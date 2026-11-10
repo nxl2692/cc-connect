@@ -443,5 +443,7 @@ func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, 
 		Images:       images,
 		Files:        fileAtts,
 		ReplyCtx:     rctx, FromVoice: fromVoice,
+
+		QuotedContent: strings.Join(quoted.content, "\n"),
 	})
 }

@@ -153,6 +153,11 @@ func (p *WSPlatform) generateReqID(prefix string) string {
 
 func (p *WSPlatform) Name() string { return "wecom" }
 
+func (p *WSPlatform) RequiresQuotedQuestionReply(replyCtx any) bool {
+	rc, ok := replyCtx.(wsReplyContext)
+	return ok && rc.chatType == "group"
+}
+
 func (p *WSPlatform) Start(handler core.MessageHandler) error {
 	p.handler = handler
 	p.ctx, p.cancel = context.WithCancel(context.Background())
@@ -448,7 +453,7 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 			MessageID: body.MsgID,
 			UserID:    body.From.UserID, UserName: body.From.UserID,
 			ChatName: chatName,
-			Content:  content, ExtraContent: quotedContent, ReplyCtx: rctx, FromVoice: true,
+			Content:  content, ExtraContent: quotedContent, QuotedContent: strings.Join(quoted.content, "\n"), ReplyCtx: rctx, FromVoice: true,
 		})
 		return
 	}
@@ -465,7 +470,7 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 			MessageID: body.MsgID,
 			UserID:    body.From.UserID, UserName: body.From.UserID,
 			ChatName: chatName,
-			Content:  content, ExtraContent: quotedContent, ReplyCtx: rctx,
+			Content:  content, ExtraContent: quotedContent, QuotedContent: strings.Join(quoted.content, "\n"), ReplyCtx: rctx,
 		})
 		return
 	}

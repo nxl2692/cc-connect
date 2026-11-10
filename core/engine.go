@@ -737,6 +737,7 @@ type pendingPermission struct {
 	ToolInput       map[string]any
 	InputPreview    string
 	Questions       []UserQuestion // non-nil for AskUserQuestion
+	QuestionQuoteID string
 	Answers         map[int]string // collected answers keyed by question index
 	CurrentQuestion int            // index of the question currently being asked
 	Resolved        chan struct{}  // closed when user responds
@@ -3675,6 +3676,9 @@ found:
 
 		curIdx := pending.CurrentQuestion
 		q := pending.Questions[curIdx]
+		if _, _, callback := parseAskQuestionCallback(content); !callback && !matchesQuestionReply(p, msg, pending.QuestionQuoteID, curIdx) {
+			return false
+		}
 		answer := e.resolveAskQuestionAnswer(q, content)
 
 		if pending.Answers == nil {
@@ -3686,7 +3690,7 @@ found:
 		if curIdx+1 < len(pending.Questions) {
 			pending.CurrentQuestion = curIdx + 1
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
-			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1)
+			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1, "", pending.QuestionQuoteID)
 			return true
 		}
 
@@ -6150,13 +6154,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				InputPreview: event.ToolInput,
 				Questions:    event.Questions,
 				Resolved:     make(chan struct{}),
+
+				QuestionQuoteID: newQuestionQuoteID(),
 			}
 			state.mu.Lock()
 			state.pending = pending
 			state.mu.Unlock()
 
 			if isAskQuestion {
-				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
+				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0, "", pending.QuestionQuoteID)
 			} else {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
@@ -12444,6 +12450,7 @@ func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName
 
 // sendAskQuestionPrompt renders one question (by index) from the AskUserQuestion list.
 // qIdx is the 0-based index of the question to display.
+// Optional IDs scope button callbacks first, then explicit quoted replies.
 func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []UserQuestion, qIdx int, requestID ...string) {
 	if qIdx >= len(questions) {
 		return
@@ -12561,7 +12568,12 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 
 	// Plain text fallback
 	var sb strings.Builder
-	sb.WriteString("❓ **")
+	quotedReply := requiresQuestionQuote(p, replyCtx) && len(requestID) > 1 && requestID[1] != ""
+	if quotedReply {
+		sb.WriteString("❓ " + questionQuoteMarker(requestID[1], qIdx) + " **")
+	} else {
+		sb.WriteString("❓ **")
+	}
 	sb.WriteString(q.Question)
 	sb.WriteString("**")
 	sb.WriteString(titleSuffix)
@@ -12577,7 +12589,11 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 		}
 		sb.WriteString("\n")
 	}
-	sb.WriteString(fmt.Sprintf("\n%s", e.i18n.T(MsgAskQuestionNote)))
+	note := MsgAskQuestionNote
+	if quotedReply {
+		note = MsgAskQuestionQuoteNote
+	}
+	sb.WriteString(fmt.Sprintf("\n%s", e.i18n.T(note)))
 	e.send(p, replyCtx, sb.String())
 }
 

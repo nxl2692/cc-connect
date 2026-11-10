@@ -443,6 +443,9 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
+
+	// QuotedContent is the explicit quote text, separate from model-facing metadata.
+	QuotedContent string
 }
 
 // EventType distinguishes different kinds of agent output.
