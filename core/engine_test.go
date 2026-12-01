@@ -4389,10 +4389,16 @@ func TestDeleteMode_SubmitBlocksActiveSession(t *testing.T) {
 	if len(agent.deleted) != 0 {
 		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
-	if len(p.getRefreshedCards()) == 0 {
+	// The result phase is published before the asynchronous RefreshCard finishes.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(p.getRefreshedCards()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	refreshed := p.getRefreshedCards()
+	if len(refreshed) == 0 {
 		t.Fatal("expected refreshed result card via RefreshCard")
 	}
-	pushedCard := p.getRefreshedCards()[len(p.getRefreshedCards())-1]
+	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Cannot delete the currently active session") {
 		t.Fatalf("result text = %q, want active-session warning", pushedCard.RenderText())
 	}
@@ -15013,7 +15019,7 @@ func TestEventsNeedResync_DefaultTrue(t *testing.T) {
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	defer e.Stop()
 
-	e.ensureInteractiveStateForQueueing("key1", p, "ctx")
+	e.ensureInteractiveStateForQueueing("key1", p, "ctx", e.sessions.GetOrCreateActive("key1"), e.agent)
 
 	e.interactiveMu.Lock()
 	state := e.interactiveStates["key1"]

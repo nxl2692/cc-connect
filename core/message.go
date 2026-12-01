@@ -106,6 +106,29 @@ type FileAttachment struct {
 	FileName string // original filename
 }
 
+// requestSummary is display metadata; attachment bytes stay out of progress views.
+func requestSummary(content string, images []ImageAttachment, files []FileAttachment) string {
+	parts := []string{}
+	if strings.TrimSpace(content) != "" {
+		parts = append(parts, content)
+	}
+	for _, image := range images {
+		name := image.FileName
+		if name == "" {
+			name = image.MimeType
+		}
+		parts = append(parts, name)
+	}
+	for _, file := range files {
+		name := file.FileName
+		if name == "" {
+			name = file.MimeType
+		}
+		parts = append(parts, name)
+	}
+	return strings.Join(parts, "\n")
+}
+
 // SaveFilesToDisk saves file attachments to disk and returns the list of
 // absolute file paths. Agents can reference these paths in their prompts so
 // the CLI can read them with built-in tools.
@@ -443,6 +466,9 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
+
+	// QuotedContent is the explicit quote text, separate from model-facing metadata.
+	QuotedContent string
 }
 
 // EventType distinguishes different kinds of agent output.

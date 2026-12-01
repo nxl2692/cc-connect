@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,6 +35,8 @@ type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 }
+
+func (e *rpcError) Error() string { return strings.TrimSpace(e.Message) }
 
 type initResponse struct {
 	ProtocolVersion string `json:"protocolVersion"`
@@ -479,12 +482,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		return fmt.Errorf("session is closed")
 	}
 
-	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
-		prompt = core.AppendFileRefs(prompt, filePaths)
-	}
-
-	prompt, imagePaths, err := s.stageImages(prompt, images)
+	prompt, imagePaths, err := s.stageTurnInput(prompt, messageID, images, files)
 	if err != nil {
 		return err
 	}
@@ -502,18 +500,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		return fmt.Errorf("codex app-server thread id is empty")
 	}
 
-	input := make([]map[string]any, 0, 1+len(imagePaths))
-	input = append(input, map[string]any{
-		"type":          "text",
-		"text":          prompt,
-		"text_elements": []any{},
-	})
-	for _, path := range imagePaths {
-		input = append(input, map[string]any{
-			"type": "localImage",
-			"path": path,
-		})
-	}
+	input := appServerUserInput(prompt, imagePaths)
 
 	params := map[string]any{
 		"threadId": threadID,
@@ -554,6 +541,34 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 	return nil
 }
 
+func (s *appServerSession) stageTurnInput(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (string, []string, error) {
+	if len(files) > 0 {
+		paths := core.SaveFilesToDisk(s.workDir, messageID, files)
+		if len(paths) != len(files) {
+			return "", nil, fmt.Errorf("codex app-server: saved %d of %d file attachments", len(paths), len(files))
+		}
+		prompt = core.AppendFileRefs(prompt, paths)
+	}
+	return s.stageImages(prompt, images)
+}
+
+func appServerUserInput(prompt string, imagePaths []string) []map[string]any {
+	input := make([]map[string]any, 0, 1+len(imagePaths))
+	input = append(input, map[string]any{
+		"type":          "text",
+		"text":          prompt,
+		"text_elements": []any{},
+	})
+	for _, path := range imagePaths {
+		input = append(input, map[string]any{
+			"type": "localImage",
+			"path": path,
+		})
+	}
+
+	return input
+}
+
 func (s *appServerSession) stageImages(prompt string, images []core.ImageAttachment) (string, []string, error) {
 	if len(images) == 0 {
 		return prompt, nil, nil
@@ -565,14 +580,19 @@ func (s *appServerSession) stageImages(prompt string, images []core.ImageAttachm
 	}
 
 	imagePaths := make([]string, 0, len(images))
-	for i, img := range images {
+	for _, img := range images {
 		ext := codexImageExt(img.MimeType)
-		fname := fmt.Sprintf("img_%d_%d%s", time.Now().UnixMilli(), i, ext)
-		fpath := filepath.Join(imgDir, fname)
-		if err := os.WriteFile(fpath, img.Data, 0o644); err != nil {
+		f, err := os.CreateTemp(imgDir, "img_*"+ext)
+		if err != nil {
+			return "", nil, fmt.Errorf("codex app-server: create image: %w", err)
+		}
+		_, writeErr := f.Write(img.Data)
+		closeErr := f.Close()
+		if err := errors.Join(writeErr, closeErr); err != nil {
+			_ = os.Remove(f.Name())
 			return "", nil, fmt.Errorf("codex app-server: save image: %w", err)
 		}
-		imagePaths = append(imagePaths, fpath)
+		imagePaths = append(imagePaths, f.Name())
 	}
 
 	if strings.TrimSpace(prompt) == "" {
@@ -1777,7 +1797,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
-			return fmt.Errorf("%s", strings.TrimSpace(resp.Error.Message))
+			return resp.Error
 		}
 		if out != nil {
 			if err := json.Unmarshal(resp.Result, out); err != nil {

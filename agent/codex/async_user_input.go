@@ -2,8 +2,10 @@ package codex
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -43,29 +45,53 @@ func (s *appServerSession) handleAsyncUserInput(item map[string]any) bool {
 }
 
 func (s *appServerSession) SteerUserInput(prompt string) (bool, error) {
+	outcome, err := s.SteerTurn(s.ActiveTurnID(), prompt)
+	return outcome == core.TurnSteerAccepted, err
+}
+
+func (s *appServerSession) ActiveTurnID() string {
 	s.stateMu.Lock()
-	turnID := s.currentTurn
-	s.stateMu.Unlock()
-	if turnID == "" {
-		return false, nil
+	defer s.stateMu.Unlock()
+	return s.currentTurn
+}
+
+func (s *appServerSession) SteerTurn(expectedTurnID, prompt string) (core.TurnSteerOutcome, error) {
+	return s.SteerTurnWithAttachments(expectedTurnID, prompt, "", nil, nil)
+}
+
+func (s *appServerSession) SteerTurnWithAttachments(expectedTurnID, prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (core.TurnSteerOutcome, error) {
+	if expectedTurnID == "" || s.ActiveTurnID() != expectedTurnID {
+		return core.TurnSteerRejected, nil
+	}
+	prompt, imagePaths, err := s.stageTurnInput(prompt, messageID, images, files)
+	if err != nil {
+		return core.TurnSteerRejected, err // no RPC was sent; independent queueing remains safe
+	}
+	if s.ActiveTurnID() != expectedTurnID {
+		return core.TurnSteerRejected, nil
 	}
 	params := map[string]any{
 		"threadId":       s.CurrentSessionID(),
-		"expectedTurnId": turnID,
-		"input": []map[string]any{{
-			"type": "text", "text": prompt, "text_elements": []any{},
-		}},
+		"expectedTurnId": expectedTurnID,
+		"input":          appServerUserInput(prompt, imagePaths),
 	}
 	var response struct {
 		TurnID string `json:"turnId"`
 	}
-	if err := s.request("turn/steer", params, &response); err != nil {
-		return false, fmt.Errorf("codex app-server answer async question: %w", err)
+	if err := s.requestWithTimeout("turn/steer", params, &response, 10*time.Second); err != nil {
+		outcome := core.TurnSteerUnknown
+		var rejected *rpcError
+		if errors.As(err, &rejected) && (rejected.Code == -32600 || rejected.Code == -32601 || rejected.Code == -32602) {
+			outcome = core.TurnSteerRejected
+		}
+		return outcome, fmt.Errorf("codex app-server turn/steer: %w", err)
 	}
-	if response.TurnID != turnID {
-		return false, fmt.Errorf("codex app-server answer returned turn %q, want %q", response.TurnID, turnID)
+	if response.TurnID != expectedTurnID {
+		return core.TurnSteerUnknown, fmt.Errorf("codex app-server steer returned turn %q, want %q", response.TurnID, expectedTurnID)
 	}
-	return true, nil
+	return core.TurnSteerAccepted, nil
 }
 
 var _ core.UserInputSteerer = (*appServerSession)(nil)
+var _ core.ActiveTurnSteerer = (*appServerSession)(nil)
+var _ core.AttachmentTurnSteerer = (*appServerSession)(nil)

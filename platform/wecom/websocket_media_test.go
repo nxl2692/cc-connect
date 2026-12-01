@@ -10,8 +10,103 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/chenhg5/cc-connect/core"
 )
+
+func TestHandleMsgCallback_FileAndFollowingInstructionStayTogether(t *testing.T) {
+	for _, scenario := range []string{"merge", "quoted"} {
+		t.Run(scenario, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				<-release
+				w.Header().Set("Content-Disposition", `attachment; filename="trace.har"`)
+				_, _ = w.Write([]byte(`{"log":{"entries":[]}}`))
+			}))
+			platform, err := newWebSocket(map[string]any{"bot_id": "bot", "bot_secret": "test", "allow_from": "*", "attachment_merge_window_ms": 100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := platform.(*WSPlatform)
+			captured := make(chan *core.Message, 4)
+			p.handler = func(_ core.Platform, msg *core.Message) { captured <- msg }
+			t.Cleanup(func() { once.Do(func() { close(release) }); _ = p.Stop(); srv.Close() })
+			send := func(id, user, kind, text string) {
+				body := wsMsgCallbackBody{MsgID: id, ChatID: "group", ChatType: "group", MsgType: kind}
+				body.From.UserID = user
+				body.Text.Content = text
+				if scenario == "quoted" && id == "explanation" {
+					body.Quote = &wsQuoteBlock{MsgType: "text", Text: &struct {
+						Content string `json:"content"`
+					}{Content: "another alert"}}
+				}
+				if kind == "file" {
+					body.File = &struct {
+						URL    string `json:"url"`
+						Aeskey string `json:"aeskey"`
+					}{URL: srv.URL}
+				}
+				p.handleMsgCallback(wsCallbackFrame(t, "req-"+id, body))
+			}
+			send("file", "alice", "file", "")
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("file download did not start")
+			}
+			send("explanation", "alice", "text", "check updateStatus in this HAR")
+			send("other-user", "bob", "text", "independent request")
+			select {
+			case msg := <-captured:
+				if msg.UserID != "bob" {
+					t.Fatalf("instruction overtook its file download: %+v", msg)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("one user's download blocked another user")
+			}
+			// ACKs must continue on the reader while a media request is pending.
+			ack := make(chan wsAckResult, 1)
+			p.pendingAcks.Store("ack-during-download", ack)
+			p.handleFrame(wsFrame{Headers: wsFrameHeaders{ReqID: "ack-during-download"}})
+			select {
+			case <-ack:
+			default:
+				t.Fatal("media download blocked ACK dispatch")
+			}
+			once.Do(func() { close(release) })
+			select {
+			case msg := <-captured:
+				if scenario == "quoted" {
+					if msg.MessageID != "file" || len(msg.Files) != 1 {
+						t.Fatal("quoted instruction consumed an unrelated pending file")
+					}
+					select {
+					case next := <-captured:
+						if next.MessageID != "explanation" || next.QuotedContent != "another alert" || len(next.Files) != 0 {
+							t.Fatal("explicit quote lost its own context")
+						}
+					case <-time.After(time.Second):
+						t.Fatal("quoted instruction was not delivered separately")
+					}
+					return
+				}
+				if msg.Content != "check updateStatus in this HAR" || len(msg.Files) != 1 || msg.Files[0].FileName != "trace.har" || msg.MessageID != "explanation" {
+					t.Fatalf("file and instruction were not one request: %+v", msg)
+				}
+				if rc := msg.ReplyCtx.(wsReplyContext); rc.reqID != "req-explanation" {
+					t.Fatal("merged reply quotes the file instead of its instruction")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("merged request was not delivered")
+			}
+		})
+	}
+}
 
 func TestParseContentDispositionFilename(t *testing.T) {
 	t.Parallel()
@@ -178,7 +273,10 @@ func TestDeliverWSMediaInbound_QuotedAttachmentsPrecedeCurrentAttachments(t *tes
 	defer srv.Close()
 
 	p, captured := newCapturedWSPlatform()
-	body := &wsMsgCallbackBody{MsgID: "quoted-media", AibotID: "bot"}
+	body := &wsMsgCallbackBody{
+		MsgID: "quoted-media", AibotID: "bot", CreateTime: 1793354400,
+		Quote: &wsQuoteBlock{MsgType: "image"},
+	}
 	p.deliverWSMediaInbound(
 		body,
 		"wecom:chat:user",
@@ -193,19 +291,22 @@ func TestDeliverWSMediaInbound_QuotedAttachmentsPrecedeCurrentAttachments(t *tes
 	if msg.Content != "inspect this" {
 		t.Fatalf("Content = %q", msg.Content)
 	}
-	if got, want := msg.ExtraContent, "[Quoted message]:\n[image]\n\n"; got != want {
-		t.Fatalf("ExtraContent = %q, want %q", got, want)
+	if !strings.HasSuffix(msg.ExtraContent, "[Quoted message]:\n[image]\n\n") || !strings.Contains(msg.ExtraContent, "quoted_message_sent_at: unavailable") {
+		t.Fatalf("quoted context or original-time availability missing: %q", msg.ExtraContent)
+	}
+	if got := contextTimestamp(t, msg.ExtraContent, "current_message_sent_at"); !got.Equal(time.Date(2026, 10, 30, 10, 0, 0, 0, time.UTC)) {
+		t.Fatalf("media callback timestamp changed: %v", got)
 	}
 	if len(msg.Images) != 2 || string(msg.Images[0].Data) != "quoted image" || string(msg.Images[1].Data) != "current image" {
 		t.Fatalf("image order = %#v", msg.Images)
 	}
 }
 
-func TestDeliverWSMediaInbound_QuotedDownloadFailureKeepsContextMarker(t *testing.T) {
+func TestPrepareWSMediaInbound_QuotedDownloadFailureKeepsContextMarker(t *testing.T) {
 	t.Parallel()
-	p, captured := newCapturedWSPlatform()
+	p, _ := newCapturedWSPlatform()
 	body := &wsMsgCallbackBody{MsgID: "quoted-media-failure"}
-	p.deliverWSMediaInbound(
+	msg, failed := p.prepareWSMediaInbound(
 		body,
 		"wecom:chat:user",
 		"",
@@ -215,7 +316,9 @@ func TestDeliverWSMediaInbound_QuotedDownloadFailureKeepsContextMarker(t *testin
 		false,
 	)
 
-	msg := <-captured
+	if !failed || msg == nil {
+		t.Fatal("missing attachment was not reported as a preparation failure")
+	}
 	if got, want := msg.ExtraContent, "[Quoted message]:\n[image]\n\n"; got != want {
 		t.Fatalf("ExtraContent = %q, want %q", got, want)
 	}

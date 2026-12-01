@@ -192,6 +192,59 @@ Returns system status and summary.
 
 ---
 
+#### GET /api/v1/usage
+
+Returns the live usage snapshot shown at the top of the Web Admin dashboard. Uses the same authentication as other management endpoints and returns `Cache-Control: no-store`. The dashboard polls every 2 seconds, cancels abandoned requests, and preserves the last successful snapshot with a reconnecting notice on errors.
+
+```json
+{
+  "ok": true,
+  "data": {
+    "sampled_at": "2026-11-05T11:30:00+08:00",
+    "window_seconds": 300,
+    "using_users": 1,
+    "recent_users": 1,
+    "processing_sessions": 2,
+    "queued_messages": 0,
+    "users": [{
+      "platform": "wecom",
+      "user_id": "user-123",
+      "user_name": "Alice",
+      "last_seen": "2026-11-05T11:29:50+08:00",
+      "started_at": "2026-11-05T11:29:50+08:00",
+      "projects": ["project-a", "project-b"],
+      "processing_sessions": 2,
+      "queued_messages": 0
+    }]
+  }
+}
+```
+
+- `using_users`: distinct senders with a request being processed or waiting in a queue. Agent startup and permission waits count until the request completes, fails or is cancelled.
+- `recent_users`: distinct senders who sent a message in the last 300 seconds. A long-running request can still be in use after this window expires.
+- `processing_sessions` and `queued_messages`: current requests, not the number of stored historical sessions or idle agent processes. Automated cron, timer and heartbeat turns do not increase the human-user counts.
+- Identity is `(platform, user_id)`, deduplicated across chats, sessions and projects. Equal display names are not merged. Different platforms cannot be assumed to identify the same person. Senders without a platform/user ID are excluded.
+- `users` includes current and recently active people, current first, with project names and timestamps; request contents and reply contents are never included. The endpoint stays responsive during slow agent startup.
+- Activity is tracked in memory from this process's real incoming messages; restarting begins a new activity window. No historical session is assumed to be a live user.
+
+#### GET /api/v1/projects/{name}/progress
+
+Read-only execution progress for messages received on the original chat platform. Uses management Bearer authentication and `Cache-Control: no-store`. It works with **Bridge disabled** and never starts an agent, sends a message, or changes the active session. Non-GET requests return 405.
+
+Optional query parameters: `key` selects a session from the response; `user` and `platform` filter the list. An unknown project or selected key returns 404.
+
+The response data contains `sampled_at`, `read_only: true`, `sessions` (summaries), and `selected` (details or null). Details contain the current request, status, turn number, timestamps, tool count, `events`, streaming `preview`, final `result`, and the last 50 saved history entries. Statuses are `idle`, `starting`, `thinking`, `working`, `responding`, `waiting_permission`, `waiting_input`, `completed`, `error`, and `interrupted`.
+
+The `queue` array contains the actual pending requests for this project, filtered by the same `user` and `platform` query parameters. Each item has a stable `key`, a `queue_key` identifying its independent conversation queue, `session_key`, sender/platform/chat metadata, a redacted `request` preview (up to 1,000 characters plus truncation suffix), the 1-based `position`, `queued_at`, `image_count`, and `file_count`. Position is computed before filtering: a user's request in position 3 remains position 3 when filtering to that user. Each conversation has its own queue; positions are not a global execution order. `queued_at` records server-side admission to the queue and is omitted when unavailable. Attachment bytes, download links, and reply credentials are not exposed.
+
+The queue view reads the engine's actual pending slice. Starting, cancelling, dropping, or removing a queue updates the next snapshot immediately; polling never dequeues, reorders, or sends a request. The page shows the sender, request preview, position, and elapsed waiting time, with a link from the dashboard's per-user queue count. Elapsed time is not an estimated completion time.
+
+The Web Admin dashboard links each user's name to `/progress/{name}?user=...&platform=...`. The page polls once per second while visible. The session page also opens this read-only view when Bridge is disabled. Permission and question prompts must be answered in the original chat.
+
+Set the global `[display] final_only = true` to suppress IM thinking, tool output, streaming previews/cards, instant replies, and intermediate assistant text. The terminal agent result is sent to IM; accumulated text is used only when that result is empty. Permission prompts, user questions, errors, command responses, and queue notifications remain available to prevent stalled or invisible requests. The default is false.
+
+Progress is an in-memory projection of the event stream already consumed by the engine. It retains up to 64 sessions (in-flight sessions are never evicted), 96 recent events per session, 16,000 characters of recent streaming output, and 32,000 characters of the final answer. A new turn replaces the previous turn's live timeline. Restarting clears timelines; saved conversation history remains available. Historical sessions without captured events display an explanatory notice. Tool summaries receive basic secret redaction and truncation; private reasoning payloads and raw permission arguments are not retained in progress events. Access to the management token grants access to conversation content, as with the existing session/history APIs.
+
 #### POST /api/v1/restart
 
 Triggers a graceful restart. The process will shut down cleanly and exec itself. A "restart successful" message may be sent to the session that initiated the restart (if applicable).

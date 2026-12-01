@@ -54,6 +54,17 @@ type ReplyContextReconstructor interface {
 	ReconstructReplyCtx(sessionKey string) (any, error)
 }
 
+// QuotedQuestionReplyPolicy lets a platform require an explicit quoted question
+// for text answers in contexts where unrelated messages share a conversation.
+type QuotedQuestionReplyPolicy interface {
+	RequiresQuotedQuestionReply(replyCtx any) bool
+}
+
+// QuotedMessageChoices identifies platforms that preserve explicit reply quotes.
+type QuotedMessageChoices interface {
+	SupportsQuotedMessageChoices(replyCtx any) bool
+}
+
 // RelayGroupVisibilityTarget is an optional interface for platforms that
 // want to customise the session key used when echoing relay request /
 // response messages into the group chat for visibility.  Platforms that
@@ -401,6 +412,37 @@ type PermissionResult struct {
 // continues working. False means there is no active turn; use normal Send instead.
 type UserInputSteerer interface {
 	SteerUserInput(prompt string) (bool, error)
+}
+
+// TurnSteerOutcome distinguishes a definite rejection from uncertain delivery.
+// Only a definite rejection is safe to retry as an independent queued request.
+type TurnSteerOutcome int
+
+const (
+	TurnSteerRejected TurnSteerOutcome = iota
+	TurnSteerAccepted
+	TurnSteerUnknown
+)
+
+// ActiveTurnSteerer pins supplemental input to the turn originally selected by
+// the user, even if another turn starts before the request reaches the backend.
+type ActiveTurnSteerer interface {
+	ActiveTurnID() string
+	SteerTurn(expectedTurnID, prompt string) (TurnSteerOutcome, error)
+}
+
+// AttachmentTurnSteerer stages attachments before adding them to a pinned turn.
+type AttachmentTurnSteerer interface {
+	SteerTurnWithAttachments(expectedTurnID, prompt, messageID string, images []ImageAttachment, files []FileAttachment) (TurnSteerOutcome, error)
+}
+
+type AttachmentSteeringProvider interface {
+	SupportsAttachmentSteering() bool
+}
+
+// TurnSteeringProvider advertises steering before its agent session has started.
+type TurnSteeringProvider interface {
+	SupportsTurnSteering() bool
 }
 
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.

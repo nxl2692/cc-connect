@@ -50,7 +50,10 @@ type wsMixedBlock struct {
 
 type wsQuoteBlock struct {
 	MsgType string `json:"msgtype"`
-	Text    *struct {
+	// Not present in the official QuoteContent schema. Preserve it when a
+	// compatible/private deployment supplies the original message timestamp.
+	CreateTime int64 `json:"create_time,omitempty"`
+	Text       *struct {
 		Content string `json:"content"`
 	} `json:"text,omitempty"`
 	Voice *struct {
@@ -370,17 +373,26 @@ func downloadWeComWSMedia(ctx context.Context, urlStr, aesKey string) (data []by
 // deliverWSMediaInbound downloads media and forwards one core.Message. Quoted media
 // is downloaded first so attachment order mirrors the quoted-context prompt.
 func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, chatName string, rctx wsReplyContext, current, quoted wsInboundParts, fromVoice bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	msg, failed := p.prepareWSMediaInbound(body, sessionKey, chatName, rctx, current, quoted, fromVoice)
+	if msg != nil && !failed {
+		p.handler(p, msg)
+	}
+}
+
+func (p *WSPlatform) prepareWSMediaInbound(body *wsMsgCallbackBody, sessionKey, chatName string, rctx wsReplyContext, current, quoted wsInboundParts, fromVoice bool) (*core.Message, bool) {
+	ctx, cancel := context.WithTimeout(p.inboundContext(), 3*time.Minute)
 	defer cancel()
 
 	var images []core.ImageAttachment
 	var fileAtts []core.FileAttachment
+	failed := false
 
 	downloadImages := func(refs []wsMediaRef) {
 		for _, im := range refs {
 			buf, fn, err := downloadWeComWSMedia(ctx, im.URL, im.Aeskey)
 			if err != nil {
 				slog.Error("wecom-ws: download image failed", "error", err)
+				failed = true
 				continue
 			}
 			base := filepath.Base(strings.TrimSpace(fn))
@@ -404,6 +416,7 @@ func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, 
 			buf, fn, err := downloadWeComWSMedia(ctx, f.URL, f.Aeskey)
 			if err != nil {
 				slog.Error("wecom-ws: download file failed", "error", err)
+				failed = true
 				continue
 			}
 			base := filepath.Base(strings.TrimSpace(fn))
@@ -423,14 +436,14 @@ func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, 
 
 	content := strings.Join(current.content, "\n")
 	content = stripWeComAtMentions(content, p.botID, body.AibotID)
-	quotedContent := formatWSQuotedContent(quoted)
+	quotedContent := formatWSInboundContext(body, quoted)
 
-	if content == "" && quotedContent == "" && len(images) == 0 && len(fileAtts) == 0 {
+	if !failed && content == "" && len(quoted.content) == 0 && len(images) == 0 && len(fileAtts) == 0 {
 		slog.Warn("wecom-ws: media inbound empty after downloads", "msg_id", body.MsgID)
-		return
+		return nil, false
 	}
 
-	p.handler(p, &core.Message{
+	return &core.Message{
 		SessionKey: sessionKey, Platform: "wecom",
 		MessageID: body.MsgID,
 		UserID:    body.From.UserID, UserName: body.From.UserID,
@@ -440,5 +453,7 @@ func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, 
 		Images:       images,
 		Files:        fileAtts,
 		ReplyCtx:     rctx, FromVoice: fromVoice,
-	})
+
+		QuotedContent: strings.Join(quoted.content, "\n"),
+	}, failed
 }

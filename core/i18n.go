@@ -456,6 +456,7 @@ const (
 
 	MsgAskQuestionTitle     MsgKey = "ask_question_title"
 	MsgAskQuestionNote      MsgKey = "ask_question_note"
+	MsgAskQuestionQuoteNote MsgKey = "ask_question_quote_note"
 	MsgAskQuestionNoteMulti MsgKey = "ask_question_note_multi"
 	MsgAskQuestionMulti     MsgKey = "ask_question_multi"
 	MsgAskQuestionPrompt    MsgKey = "ask_question_prompt"
@@ -549,14 +550,34 @@ const (
 
 	MsgCommandTimeout MsgKey = "command_timeout"
 
-	MsgBannedWordBlocked MsgKey = "banned_word_blocked"
-	MsgCommandDisabled   MsgKey = "command_disabled"
-	MsgAdminRequired     MsgKey = "admin_required"
-	MsgRateLimited       MsgKey = "rate_limited"
-	MsgPsSent            MsgKey = "ps_sent"
-	MsgPsSendFailed      MsgKey = "ps_send_failed"
-	MsgPsEmpty           MsgKey = "ps_empty"
-	MsgPsNoSession       MsgKey = "ps_no_session"
+	MsgBannedWordBlocked       MsgKey = "banned_word_blocked"
+	MsgCommandDisabled         MsgKey = "command_disabled"
+	MsgAdminRequired           MsgKey = "admin_required"
+	MsgRateLimited             MsgKey = "rate_limited"
+	MsgPsSent                  MsgKey = "ps_sent"
+	MsgPsSendFailed            MsgKey = "ps_send_failed"
+	MsgPsEmpty                 MsgKey = "ps_empty"
+	MsgPsNoSession             MsgKey = "ps_no_session"
+	MsgAttachmentReceiveFailed MsgKey = "attachment_receive_failed"
+
+	MsgQueueChoicePrompt   MsgKey = "queue_choice_prompt"
+	MsgQueueChoiceKeep     MsgKey = "queue_choice_keep"
+	MsgQueueChoiceSending  MsgKey = "queue_choice_sending"
+	MsgQueueChoiceSteered  MsgKey = "queue_choice_steered"
+	MsgQueueChoiceStarted  MsgKey = "queue_choice_started"
+	MsgQueueChoiceExpired  MsgKey = "queue_choice_expired"
+	MsgQueueChoiceOwner    MsgKey = "queue_choice_owner"
+	MsgQueueChoiceInvalid  MsgKey = "queue_choice_invalid"
+	MsgQueueChoiceEnded    MsgKey = "queue_choice_ended"
+	MsgQueueChoiceRejected MsgKey = "queue_choice_rejected"
+	MsgQueueChoiceUnknown  MsgKey = "queue_choice_unknown"
+	MsgQueueStatePending   MsgKey = "queue_state_pending"
+	MsgQueueStateQueued    MsgKey = "queue_state_queued"
+	MsgQueueStateSending   MsgKey = "queue_state_sending"
+	MsgQueueStateUnknown   MsgKey = "queue_state_unknown"
+	MsgTaskStatusSummary   MsgKey = "task_status_summary"
+	MsgTaskStatusCurrent   MsgKey = "task_status_current"
+	MsgTaskStatusQueued    MsgKey = "task_status_queued"
 
 	MsgWhoamiTitle     MsgKey = "whoami_title"
 	MsgWhoamiCardTitle MsgKey = "whoami_card_title"
@@ -701,6 +722,139 @@ const (
 )
 
 var messages = map[MsgKey]map[Language]string{
+	MsgAttachmentReceiveFailed: {
+		LangEnglish:            "An attachment could not be received. This request has not been sent to the AI. Please upload the attachment again and resend your instructions.",
+		LangChinese:            "附件接收失败，本次请求尚未交给 AI。请重新上传附件并发送处理说明。",
+		LangTraditionalChinese: "附件接收失敗，本次請求尚未交給 AI。請重新上傳附件並傳送處理說明。",
+		LangJapanese:           "添付ファイルを受信できませんでした。このリクエストは AI に送信していません。添付ファイルと指示を再送信してください。",
+		LangSpanish:            "No se pudo recibir un archivo adjunto. Esta solicitud no se ha enviado a la IA. Vuelve a subir el archivo y envía de nuevo las instrucciones.",
+	},
+	MsgQueueChoicePrompt: {
+		LangEnglish:            "A task is running. This message is queued at position %d.\nMessage: %s\n\n1. Keep queued: run it after earlier requests; this is also the default without a reply.\n2. Supplement the current task: remove this request from the queue and deliver its text to the original task.\n\nQuote this prompt and reply 1 or 2. Mention the bot in group chats.",
+		LangChinese:            "当前有任务正在执行，本条消息已入队，排在第 %d 位。\n消息：%s\n\n1．保持排队：前面的任务结束后执行，不回复也按此处理。\n2．补充引导：取消本条消息的独立排队，将内容补充到原任务。\n\n请引用本提示回复 1 或 2，群聊中请 @机器人。",
+		LangTraditionalChinese: "目前有任務正在執行，本則訊息已入列，排在第 %d 位。\n訊息：%s\n\n1．保持排隊：前面的任務結束後執行，不回覆也依此處理。\n2．補充引導：取消本則訊息的獨立排隊，將內容補充至原任務。\n\n請引用本提示回覆 1 或 2，群聊中請 @機器人。",
+		LangJapanese:           "タスクを実行中です。このメッセージは %d 番目に待機しています。\nメッセージ：%s\n\n1. 待機を継続：先のリクエストが完了したら実行します。返信がない場合も同様です。\n2. 実行中のタスクに補足：待機列から外し、元のタスクに内容を追加します。\n\nこの案内を引用して 1 または 2 と返信してください。グループではボットをメンションしてください。",
+		LangSpanish:            "Hay una tarea en curso. Este mensaje está en la posición %d de la cola.\nMensaje: %s\n\n1. Mantener en cola: ejecutar después de las solicitudes anteriores; es la opción predeterminada si no respondes.\n2. Complementar la tarea actual: retirar esta solicitud de la cola y enviar su texto a la tarea original.\n\nCita este aviso y responde 1 o 2. En grupos, menciona al bot.",
+	},
+	MsgQueueChoiceKeep: {
+		LangEnglish:            "Kept in the queue.",
+		LangChinese:            "本条消息继续排队。",
+		LangTraditionalChinese: "本則訊息繼續排隊。",
+		LangJapanese:           "待機を継続します。",
+		LangSpanish:            "El mensaje sigue en la cola.",
+	},
+	MsgQueueChoiceSending: {
+		LangEnglish:            "Delivering the supplement; please do not submit it again.",
+		LangChinese:            "正在转为补充引导，请勿重复提交。",
+		LangTraditionalChinese: "正在轉為補充引導，請勿重複提交。",
+		LangJapanese:           "補足を送信中です。再送信しないでください。",
+		LangSpanish:            "Enviando el complemento; no lo vuelvas a enviar.",
+	},
+	MsgQueueChoiceSteered: {
+		LangEnglish:            "Added to the original task and removed from the queue. Acceptance does not mean the AI has already acted on it.",
+		LangChinese:            "已追加到原任务，并移出队列。送达不代表 AI 已经执行了这条补充。",
+		LangTraditionalChinese: "已追加至原任務，並移出佇列。送達不代表 AI 已經執行這則補充。",
+		LangJapanese:           "元のタスクに追加し、待機列から削除しました。受信は AI が対応済みであることを意味しません。",
+		LangSpanish:            "Añadido a la tarea original y retirado de la cola. La recepción no significa que la IA ya haya actuado.",
+	},
+	MsgQueueChoiceStarted: {
+		LangEnglish:            "This request has already started or finished; it will not be submitted again.",
+		LangChinese:            "本条消息已开始处理或已经结束，不再重复提交。",
+		LangTraditionalChinese: "本則訊息已開始處理或已結束，不再重複提交。",
+		LangJapanese:           "このリクエストは開始済み、または完了済みです。再送信しません。",
+		LangSpanish:            "Esta solicitud ya se inició o terminó; no se enviará otra vez.",
+	},
+	MsgQueueChoiceExpired: {
+		LangEnglish:            "This choice is no longer available; the request will not be resubmitted.",
+		LangChinese:            "该选择已失效，不会重新提交消息。",
+		LangTraditionalChinese: "此選擇已失效，不會重新提交訊息。",
+		LangJapanese:           "この選択は無効です。リクエストは再送信しません。",
+		LangSpanish:            "Esta elección ya no está disponible; no se volverá a enviar la solicitud.",
+	},
+	MsgQueueChoiceOwner: {
+		LangEnglish:            "Only the original sender can choose how to handle this request.",
+		LangChinese:            "仅原消息发送人可以选择处理方式。",
+		LangTraditionalChinese: "僅原訊息發送者可以選擇處理方式。",
+		LangJapanese:           "元の送信者のみが処理方法を選択できます。",
+		LangSpanish:            "Solo el remitente original puede elegir cómo gestionar esta solicitud.",
+	},
+	MsgQueueChoiceInvalid: {
+		LangEnglish:            "Quote this prompt and reply 1 (keep queued) or 2 (supplement the original task).",
+		LangChinese:            "请引用本提示回复 1（保持排队）或 2（补充引导）。",
+		LangTraditionalChinese: "請引用本提示回覆 1（保持排隊）或 2（補充引導）。",
+		LangJapanese:           "この案内を引用し、1（待機継続）または 2（元のタスクに補足）と返信してください。",
+		LangSpanish:            "Cita este aviso y responde 1 (mantener en cola) o 2 (complementar la tarea original).",
+	},
+	MsgQueueChoiceEnded: {
+		LangEnglish:            "The original task has ended. This request keeps its queue position and will start when the session is available.",
+		LangChinese:            "原任务已结束，本条消息保留原队列位置，会在会话空闲时独立执行。",
+		LangTraditionalChinese: "原任務已結束，本則訊息保留原佇列位置，會在對話空閒時獨立執行。",
+		LangJapanese:           "元のタスクは終了しました。待機位置を維持し、セッションが空いたら独立して実行します。",
+		LangSpanish:            "La tarea original terminó. Se conserva la posición de esta solicitud y se ejecutará cuando la sesión esté disponible.",
+	},
+	MsgQueueChoiceRejected: {
+		LangEnglish:            "The supplement was not accepted. The request remains queued and will run when the session is available.",
+		LangChinese:            "补充引导未被接收，本条消息继续排队，会在会话空闲时执行。",
+		LangTraditionalChinese: "補充引導未被接收，本則訊息繼續排隊，會在對話空閒時執行。",
+		LangJapanese:           "補足は受信されませんでした。待機を継続し、セッションが空いたら実行します。",
+		LangSpanish:            "El complemento no fue aceptado. La solicitud sigue en cola y se ejecutará cuando la sesión esté disponible.",
+	},
+	MsgQueueChoiceUnknown: {
+		LangEnglish:            "Supplement delivery is uncertain. Automatic execution is paused to avoid duplicates. Check the progress first. If you still want a separate execution, quote this prompt and reply 1; this may repeat work.",
+		LangChinese:            "无法确认补充引导是否送达，已暂停本条消息的自动执行，避免重复。请先检查进度；如果仍需独立执行，请引用本提示回复 1，可能重复执行。",
+		LangTraditionalChinese: "無法確認補充引導是否送達，已暫停本則訊息的自動執行，避免重複。請先檢查進度；若仍需獨立執行，請引用本提示回覆 1，可能重複執行。",
+		LangJapanese:           "補足が届いたか確認できないため、自動実行を保留しています。進捗を確認してください。独立して再実行する場合は、この案内を引用して 1 と返信してください。重複実行の可能性があります。",
+		LangSpanish:            "No se puede confirmar la entrega del complemento. La ejecución automática está pausada para evitar duplicados. Revisa el progreso. Si aún quieres una ejecución independiente, cita este aviso y responde 1; podría repetirse el trabajo.",
+	},
+	MsgQueueStatePending: {
+		LangEnglish:            "default queue; choice available",
+		LangChinese:            "默认排队，可选择引导",
+		LangTraditionalChinese: "預設排隊，可選擇引導",
+		LangJapanese:           "待機（補足への変更可）",
+		LangSpanish:            "en cola; elección disponible",
+	},
+	MsgQueueStateQueued: {
+		LangEnglish:            "queued",
+		LangChinese:            "排队中",
+		LangTraditionalChinese: "排隊中",
+		LangJapanese:           "待機中",
+		LangSpanish:            "en cola",
+	},
+	MsgQueueStateSending: {
+		LangEnglish:            "delivering supplement",
+		LangChinese:            "转引导中",
+		LangTraditionalChinese: "轉引導中",
+		LangJapanese:           "補足を送信中",
+		LangSpanish:            "enviando complemento",
+	},
+	MsgQueueStateUnknown: {
+		LangEnglish:            "delivery uncertain; execution paused",
+		LangChinese:            "送达待确认，暂停执行",
+		LangTraditionalChinese: "送達待確認，暫停執行",
+		LangJapanese:           "配信未確認・実行保留",
+		LangSpanish:            "entrega incierta; ejecución pausada",
+	},
+	MsgTaskStatusSummary: {
+		LangEnglish:            "\n\n📋 Current session — running: %d · queued: %d",
+		LangChinese:            "\n\n📋 当前会话 — 执行中：%d · 排队中：%d",
+		LangTraditionalChinese: "\n\n📋 目前對話 — 執行中：%d · 排隊中：%d",
+		LangJapanese:           "\n\n📋 現在のセッション — 実行中：%d · 待機中：%d",
+		LangSpanish:            "\n\n📋 Sesión actual — en curso: %d · en cola: %d",
+	},
+	MsgTaskStatusCurrent: {
+		LangEnglish:            "Running #%s: %s · elapsed %s",
+		LangChinese:            "执行中 #%s：%s · 已运行 %s",
+		LangTraditionalChinese: "執行中 #%s：%s · 已執行 %s",
+		LangJapanese:           "実行中 #%s：%s · 経過 %s",
+		LangSpanish:            "En curso #%s: %s · transcurrido %s",
+	},
+	MsgTaskStatusQueued: {
+		LangEnglish:            "%d. #%s [%s] %s",
+		LangChinese:            "%d. #%s [%s] %s",
+		LangTraditionalChinese: "%d. #%s [%s] %s",
+		LangJapanese:           "%d. #%s [%s] %s",
+		LangSpanish:            "%d. #%s [%s] %s",
+	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
 		LangChinese:            "⏳ 处理中...",
@@ -2820,6 +2974,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "請回覆逗號分隔的選項編號（如 1,3）或直接輸入你的回答",
 		LangJapanese:           "カンマ区切りの番号（例: 1,3）で返信するか、直接回答を入力してください",
 		LangSpanish:            "Responda con los números de opción separados por comas (ej. 1,3) o escriba su respuesta",
+	},
+	MsgAskQuestionQuoteNote: {
+		LangEnglish:            "Quote this question and @mention the bot to answer. You may enter an option number or your own answer.",
+		LangChinese:            "请引用本条追问并 @机器人回答，可输入选项编号或直接填写答案。",
+		LangTraditionalChinese: "請引用本則追問並 @機器人回答，可輸入選項編號或直接填寫答案。",
+		LangJapanese:           "この質問を引用し、ボットを @メンションして、選択肢の番号または回答を入力してください。",
+		LangSpanish:            "Cite esta pregunta y mencione al bot con @ para responder con un número de opción o su propia respuesta.",
 	},
 	MsgAskQuestionMulti: {
 		LangEnglish:            " (multiple selections allowed, separate with commas)",

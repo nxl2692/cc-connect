@@ -1,6 +1,7 @@
 package core
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 
 type pendingUserInput struct {
 	id         string
+	quoteID    string
 	questions  []UserQuestion
 	answers    []string
 	current    int
@@ -21,13 +23,14 @@ func (e *Engine) showAsyncUserInput(state *interactiveState, p Platform, replyCt
 	}
 	pending := &pendingUserInput{
 		id:        base64.RawURLEncoding.EncodeToString([]byte(event.RequestID)),
+		quoteID:   newQuestionQuoteID(),
 		questions: event.Questions,
 		answers:   make([]string, len(event.Questions)),
 	}
 	state.mu.Lock()
 	state.pendingUserInput = pending
 	state.mu.Unlock()
-	e.sendAskQuestionPrompt(p, replyCtx, pending.questions, 0, pending.id)
+	e.sendAskQuestionPrompt(p, replyCtx, pending.questions, 0, pending.id, pending.quoteID)
 }
 
 // Unlike a permission request, an async question neither stops the event reader
@@ -53,6 +56,10 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 	}
 	index := pending.current
 	question := pending.questions[index]
+	if !callback && !matchesQuestionReply(p, msg, pending.quoteID, index) {
+		state.mu.Unlock()
+		return content, false
+	}
 	if callback {
 		qIdx, qErr := strconv.Atoi(parts[2])
 		option, optErr := strconv.Atoi(parts[3])
@@ -69,7 +76,7 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		next := pending.current
 		state.mu.Unlock()
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", question.Question, answer))
-		e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.questions, next, pending.id)
+		e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.questions, next, pending.id, pending.quoteID)
 		return content, true
 	}
 	pending.responding = true
@@ -79,6 +86,9 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		lines = append(lines, q.Question+": "+pending.answers[i])
 	}
 	prompt := strings.Join(lines, "\n")
+	if msg.ExtraContent != "" {
+		prompt = msg.ExtraContent + "\n" + prompt
+	}
 	state.mu.Unlock()
 
 	steered := false
@@ -107,4 +117,30 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 	// A completed turn uses the ordinary message path, including its busy lock,
 	// queue, history persistence and foreground event-reader ownership.
 	return prompt, false
+}
+
+func newQuestionQuoteID() string {
+	return strings.ToUpper(rand.Text()[:10])
+}
+
+func questionQuoteMarker(id string, index int) string {
+	return fmt.Sprintf("[Q-%s-%d]", id, index+1)
+}
+
+func requiresQuestionQuote(p Platform, replyCtx any) bool {
+	policy, ok := p.(QuotedQuestionReplyPolicy)
+	return ok && policy.RequiresQuotedQuestionReply(replyCtx)
+}
+
+func matchesQuestionReply(p Platform, msg *Message, id string, index int) bool {
+	if !requiresQuestionQuote(p, msg.ReplyCtx) {
+		return true
+	}
+	if id == "" {
+		return false
+	}
+	// Match only the start of the explicit quote, never a marker copied into
+	// the answer or a question embedded deeper in another quoted message.
+	quoted := strings.Join(strings.Fields(msg.QuotedContent), " ")
+	return strings.HasPrefix(quoted, "❓ "+questionQuoteMarker(id, index)+" ")
 }

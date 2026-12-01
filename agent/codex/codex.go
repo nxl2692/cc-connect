@@ -490,6 +490,14 @@ func (a *Agent) SetSessionEnv(env []string) {
 	a.sessionEnv = env
 }
 
+func (a *Agent) SupportsTurnSteering() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.backend == "app_server"
+}
+
+func (a *Agent) SupportsAttachmentSteering() bool { return a.SupportsTurnSteering() }
+
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	a.mu.Lock()
 	mode := a.mode
