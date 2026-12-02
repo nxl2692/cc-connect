@@ -351,15 +351,17 @@ func TestAppServerSession_ReadLoopHandlesLargeResponseLine(t *testing.T) {
 	s.wg.Wait()
 }
 
-func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
+func TestAppServerSession_ResumeUsesWorkDirAndOmitsExtendedHistory(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	workDir := t.TempDir()
 	stdin := &lockedWriteCloser{}
 	s := &appServerSession{
 		ctx:     ctx,
 		stdin:   stdin,
 		pending: make(map[int64]chan rpcResponseEnvelope),
+		workDir: workDir,
 	}
 
 	done := make(chan error, 1)
@@ -381,6 +383,9 @@ func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
 	}
 	if got := request.Params["threadId"]; got != "thread-existing" {
 		t.Fatalf("threadId = %#v, want thread-existing", got)
+	}
+	if got := request.Params["cwd"]; got != workDir {
+		t.Fatalf("cwd = %#v, want %q", got, workDir)
 	}
 	if got := request.Params["persistExtendedHistory"]; got != false {
 		t.Fatalf("persistExtendedHistory = %#v, want false", got)

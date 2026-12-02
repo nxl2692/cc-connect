@@ -362,6 +362,10 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	if resumeID != "" && resumeID != core.ContinueSession {
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
+		if workDir := s.GetWorkDir(); workDir != "" {
+			// Resume otherwise reuses the directory saved with the thread.
+			params["cwd"] = workDir
+		}
 
 		var resp threadResumeResponse
 		if err := s.request("thread/resume", params, &resp); err != nil {
