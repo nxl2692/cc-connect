@@ -43,6 +43,7 @@ type WSPlatform struct {
 	inboundQueues         map[string]*wsInboundQueue
 	inboundStopped        bool
 	attachmentMergeWindow time.Duration
+	memberDirectory       *wsMemberDirectory
 }
 
 const (
@@ -149,6 +150,10 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 			return nil, fmt.Errorf("wecom-ws: attachment_merge_window_ms must be between 0 and 30000")
 		}
 	}
+	directory, err := newWSMemberDirectory(opts, botID)
+	if err != nil {
+		return nil, err
+	}
 
 	return &WSPlatform{
 		botID:                 botID,
@@ -156,6 +161,7 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 		allowFrom:             allowFrom,
 		wsURL:                 wsURL,
 		attachmentMergeWindow: time.Duration(mergeWindow) * time.Millisecond,
+		memberDirectory:       directory,
 	}, nil
 }
 
@@ -442,9 +448,6 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 
 	sessionKey := fmt.Sprintf("wecom:%s:%s", chatID, body.From.UserID)
 
-	// WS mode does not provide display names; the protocol only carries userID.
-	// Name resolution would require a separate HTTP API call with corpSecret,
-	// which is unavailable in WebSocket-only mode.
 	chatName := ""
 	if body.ChatType == "group" {
 		chatName = body.ChatID

@@ -103,6 +103,7 @@ func (p *WSPlatform) runInboundQueue(queue *wsInboundQueue) {
 			}
 			continue
 		}
+		job.message.UserName = p.memberDirectory.displayName(p.inboundContext(), job.message.UserID)
 		if !p.deliverInboundInOrder(queue, job.message) {
 			return
 		}

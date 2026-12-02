@@ -33,6 +33,12 @@ WebSocket 接入会将时间元数据与消息正文分开传给 Agent，覆盖�
 
 可在 WebSocket 平台 options 中设置 `attachment_merge_window_ms`（默认 `3000`，范围 `0`–`30000`）；设为 `0` 关闭合并，消息顺序仍会保留。超出窗口的消息沿用普通会话处理。Codex `app_server` 后端支持将文件和图片一起补充到正在执行的任务；忙碌时引用选择提示回复 `2` 即可。
 
+### 发送人姓名与本地缓存
+
+如需自动查发送人姓名，在长连接平台的 options 中配置 `directory_corp_id` 和 `directory_secret_file`。后者填写存放自建应用 Secret 的文件绝对路径，文件权限设为 `0600`。在项目级配置 `inject_sender = true` 后，Agent 的消息上下文会包含查到的发送人姓名。
+
+缓存缺少姓名时，cc-connect 会调用企微 API。自建应用的可见范围需覆盖该成员，调用机器的出口 IP 需在应用的「企业可信 IP」中。查到的成员账号和姓名保存在 `<data_dir>/wecom/members/`，重启后仍可使用，缓存不会自动过期。IP 白名单失效时，已缓存的成员照常识别，未缓存的成员使用回调中的原始 ID。
+
 ### 前置要求
 
 - 企业微信管理员权限
