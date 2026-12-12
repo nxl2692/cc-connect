@@ -714,7 +714,7 @@ func (a *Agent) GetMode() string {
 	return a.mode
 }
 
-// WorkspaceAgentOptions preserves backend and permission settings for derived workspaces.
+// WorkspaceAgentOptions preserves backend, prompt and permission settings for derived workspaces.
 func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -728,6 +728,12 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.model != "" {
 		opts["model"] = a.model
+	}
+	if a.systemPrompt != "" {
+		opts["system_prompt"] = a.systemPrompt
+	}
+	if a.appendPrompt != "" {
+		opts["append_system_prompt"] = a.appendPrompt
 	}
 	if a.reasoningEffort != "" {
 		opts["reasoning_effort"] = a.reasoningEffort

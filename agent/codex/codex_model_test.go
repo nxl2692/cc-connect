@@ -207,3 +207,26 @@ func TestGoalContinuationOptionsRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceAgentOptions_PreservesProjectPrompts(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := New(map[string]any{
+		"cmd":                  []string{bin},
+		"system_prompt":        "project instructions",
+		"append_system_prompt": "extra instructions",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := New(parent.(*Agent).WorkspaceAgentOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := child.(*Agent)
+	if a.systemPrompt != "project instructions" || a.appendPrompt != "extra instructions" {
+		t.Fatalf("derived workspace got system_prompt=%q, append_system_prompt=%q", a.systemPrompt, a.appendPrompt)
+	}
+}
