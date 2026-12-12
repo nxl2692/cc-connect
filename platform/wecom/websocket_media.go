@@ -400,7 +400,13 @@ func downloadWeComWSMedia(ctx context.Context, urlStr, aesKey string) (data []by
 // deliverWSMediaInbound downloads media and forwards one core.Message. Quoted media
 // is downloaded first so attachment order mirrors the quoted-context prompt.
 func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, chatName string, rctx wsReplyContext, current, quoted wsInboundParts, fromVoice bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	p.enqueueInbound(sessionKey, func() *core.Message {
+		return p.prepareWSMediaInbound(body, sessionKey, chatName, rctx, current, quoted, fromVoice)
+	})
+}
+
+func (p *WSPlatform) prepareWSMediaInbound(body *wsMsgCallbackBody, sessionKey, chatName string, rctx wsReplyContext, current, quoted wsInboundParts, fromVoice bool) *core.Message {
+	ctx, cancel := context.WithTimeout(p.inboundContext(), 3*time.Minute)
 	defer cancel()
 
 	var images []core.ImageAttachment
@@ -458,10 +464,10 @@ func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, 
 
 	if content == "" && quotedContent == "" && len(images) == 0 && len(fileAtts) == 0 {
 		slog.Warn("wecom-ws: media inbound empty after downloads", "msg_id", body.MsgID)
-		return
+		return nil
 	}
 
-	p.handler(p, &core.Message{
+	return &core.Message{
 		SessionKey: sessionKey, Platform: "wecom",
 		MessageID: body.MsgID,
 		UserID:    body.From.UserID, UserName: body.From.UserID,
@@ -471,5 +477,5 @@ func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, 
 		Images:       images,
 		Files:        fileAtts,
 		ReplyCtx:     rctx, FromVoice: fromVoice,
-	})
+	}
 }

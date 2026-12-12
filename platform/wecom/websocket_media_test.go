@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -470,6 +471,57 @@ func TestHandleMsgCallback_QuotedFileWithoutURLIsMarkedUnavailable(t *testing.T)
 					t.Fatal("handler not called")
 				}
 			})
+		}
+	}
+}
+
+func TestHandleMsgCallback_TextDoesNotOvertakeFileDownload(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		w.Header().Set("Content-Disposition", `attachment; filename="data.txt"`)
+		_, _ = w.Write([]byte("sample"))
+	}))
+	defer srv.Close()
+	defer unblock()
+	p, messages := newCapturedWSPlatform()
+	send := func(id, user string) {
+		body := wsMsgCallbackBody{MsgID: id, ChatID: "group", ChatType: "group", MsgType: "text"}
+		body.From.UserID, body.Text.Content = user, "read the file"
+		if id == "file" {
+			body.MsgType = "file"
+			body.File = &struct {
+				URL    string `json:"url"`
+				Aeskey string `json:"aeskey"`
+			}{URL: srv.URL}
+		}
+		p.handleMsgCallback(wsCallbackFrame(t, "req-"+id, body))
+	}
+	send("file", "alice")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("download did not start")
+	}
+	send("instruction", "alice")
+	send("independent", "bob")
+	for _, want := range []string{"independent", "file", "instruction"} {
+		select {
+		case msg := <-messages:
+			if msg.MessageID != want {
+				t.Fatalf("got %q before %q", msg.MessageID, want)
+			}
+			if want == "file" && (len(msg.Files) != 1 || string(msg.Files[0].Data) != "sample") {
+				t.Fatal("missing file")
+			}
+			if want == "independent" {
+				unblock()
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for %s", want)
 		}
 	}
 }

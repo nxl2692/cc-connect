@@ -46,6 +46,9 @@ type WSPlatform struct {
 	unauthorizedMu      sync.Mutex
 	unauthorizedCancel  context.CancelFunc // non-nil until the single task exits
 	unauthorizedStopped bool
+
+	inboundMu   sync.Mutex
+	inboundTail map[string]chan struct{}
 }
 
 const (
@@ -442,18 +445,19 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		}
 		if current.hasMedia() || quoted.hasMedia() {
 			slog.Info("wecom-ws: voice + media", "user", body.From.UserID, "images", len(current.images)+len(quoted.images), "files", len(current.files)+len(quoted.files))
-			go p.deliverWSMediaInbound(&body, sessionKey, chatName, rctx, current, quoted, true)
+			p.deliverWSMediaInbound(&body, sessionKey, chatName, rctx, current, quoted, true)
 			return
 		}
 		content := stripWeComAtMentions(strings.Join(current.content, "\n"), p.botID, body.AibotID)
 		slog.Debug("wecom-ws: voice received (transcribed)", "user", body.From.UserID, "len", len(content))
-		go p.handler(p, &core.Message{
+		msg := &core.Message{
 			SessionKey: sessionKey, Platform: "wecom",
 			MessageID: body.MsgID,
 			UserID:    body.From.UserID, UserName: body.From.UserID,
 			ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
 			Content: content, ExtraContent: quotedContent, ReplyCtx: rctx, FromVoice: true,
-		})
+		}
+		p.enqueueInbound(sessionKey, func() *core.Message { return msg })
 		return
 	}
 
@@ -464,19 +468,20 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		}
 		content := stripWeComAtMentions(strings.Join(current.content, "\n"), p.botID, body.AibotID)
 		slog.Debug("wecom-ws: text received", "user", body.From.UserID, "len", len(content))
-		go p.handler(p, &core.Message{
+		msg := &core.Message{
 			SessionKey: sessionKey, Platform: "wecom",
 			MessageID: body.MsgID,
 			UserID:    body.From.UserID, UserName: body.From.UserID,
 			ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
 			Content: content, ExtraContent: quotedContent, ReplyCtx: rctx,
-		})
+		}
+		p.enqueueInbound(sessionKey, func() *core.Message { return msg })
 		return
 	}
 
 	slog.Info("wecom-ws: media message", "msg_type", body.MsgType, "user", body.From.UserID,
 		"images", len(current.images)+len(quoted.images), "files", len(current.files)+len(quoted.files), "text_parts", len(current.content))
-	go p.deliverWSMediaInbound(&body, sessionKey, chatName, rctx, current, quoted, false)
+	p.deliverWSMediaInbound(&body, sessionKey, chatName, rctx, current, quoted, false)
 }
 
 // Reply sends a response message via aibot_respond_msg using the stream format.
