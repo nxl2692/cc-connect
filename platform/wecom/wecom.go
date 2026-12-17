@@ -444,11 +444,7 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 				slog.Error("wecom: download file failed", "error", err)
 				return
 			}
-			baseName := filepath.Base(strings.TrimSpace(msg.FileName))
-			if baseName == "" || baseName == "." {
-				baseName = "attachment"
-			}
-			mt := wecomInboundFileMime(baseName, fileData)
+			baseName, mt := inboundFileMetadata(msg.FileName, fileData)
 			p.handler(p, &core.Message{
 				SessionKey: sessionKey, Platform: "wecom",
 				MessageID: strconv.FormatInt(msg.MsgId, 10),
