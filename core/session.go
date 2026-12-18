@@ -71,6 +71,11 @@ type Session struct {
 	// sessions cannot permanently occupy the active slot.
 	ExplicitActivatedAt time.Time `json:"explicit_activated_at,omitempty"`
 
+	// Model is the model pinned to this session by `/model switch` when the
+	// project uses model_scope = "session". Empty means "use the agent's
+	// default model". Never set under the default global scope.
+	Model string `json:"model,omitempty"`
+
 	mu        sync.Mutex `json:"-"`
 	busy      bool       `json:"-"`
 	busySince time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
@@ -363,6 +368,23 @@ func (s *Session) GetActiveProvider() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ActiveProvider
+}
+
+// SetModel pins model to this session without changing the agent default.
+// Pass an empty string to fall back to the agent default. Callers are
+// expected to call SessionManager.Save() afterwards.
+func (s *Session) SetModel(model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Model = strings.TrimSpace(model)
+}
+
+// GetModel atomically reads the model pinned to this session. Empty means
+// "use the agent default".
+func (s *Session) GetModel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Model
 }
 
 // SetAgentSessionID atomically sets the agent session ID and agent type.
@@ -981,6 +1003,7 @@ func (sm *SessionManager) saveLocked() {
 			CreatedAt:                    s.CreatedAt,
 			UpdatedAt:                    s.UpdatedAt,
 			LastUserActivity:             s.LastUserActivity,
+			Model:                        s.Model,
 			// #1731: explicit-activation timestamp must survive a process
 			// restart; otherwise a /switch followed by a crash would lose the
 			// exemption and the next message after restart would be rotated.

@@ -751,6 +751,7 @@ func main() {
 		applyHistoryBootstrapConfig(&proj, engine)
 		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 		engine.SetResetOnIdle(resetIdle)
+		engine.SetModelScope(proj.ModelScope)
 		engine.SetAutoNameSessions(proj.AutoNameSessions)
 		if defaulted {
 			slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
@@ -1926,6 +1927,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	applyHistoryBootstrapConfig(proj, engine)
 	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 	engine.SetResetOnIdle(resetIdle)
+	engine.SetModelScope(proj.ModelScope)
 	engine.SetAutoNameSessions(proj.AutoNameSessions)
 	if defaulted {
 		slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",

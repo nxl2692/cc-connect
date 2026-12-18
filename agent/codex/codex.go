@@ -35,6 +35,8 @@ func init() {
 //   - "auto-edit": --sandbox workspace-write + approval_policy=never (alias of full-auto)
 //   - "full-auto": --sandbox workspace-write + approval_policy=never
 //   - "yolo":      --dangerously-bypass-approvals-and-sandbox
+var _ core.SessionModelStarter = (*Agent)(nil)
+
 type Agent struct {
 	workDir                string
 	model                  string
@@ -630,10 +632,20 @@ func (a *Agent) SupportsAttachmentSteering() bool { return a.SupportsTurnSteerin
 
 // StartSession starts or resumes a session using the configured backend and permissions.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "")
+}
+
+// StartSessionWithModel starts or resumes a session with a per-session model
+// override (model_scope = "session") without changing the agent default or
+// the active provider.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	mode := a.mode
 	model := a.model
-	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
 	backend := a.backend
 	appServerURL := a.appServerURL
 	permissionProfile := a.permissionProfile
@@ -658,6 +670,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		}
 		baseURL = a.providers[a.activeIdx].BaseURL
 	}
+	if modelOverride != "" {
+		model = modelOverride
+	}
+	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 	provName, provAPIKey, provWireAPI, provHeaders := a.activeProviderCodexConfig()
 	a.mu.Unlock()
 
