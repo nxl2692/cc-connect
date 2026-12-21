@@ -392,6 +392,9 @@
     "logLevel": "Nivel de registro"
   },
   "globalProviders": {
+    "keySaved": "Clave guardada. Introduce otra para sustituirla",
+    "clearKey": "Borrar clave guardada",
+    "undoClearKey": "Deshacer eliminación",
     "title": "Gestión de proveedores",
     "subtitle": "Administra proveedores de API compartidos globalmente entre todos los proyectos",
     "add": "Agregar proveedor",

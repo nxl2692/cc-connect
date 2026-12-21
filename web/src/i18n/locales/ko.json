@@ -392,6 +392,9 @@
     "logLevel": "로그 레벨"
   },
   "globalProviders": {
+    "keySaved": "저장된 키를 바꾸려면 새 키를 입력하세요",
+    "clearKey": "저장된 키 삭제",
+    "undoClearKey": "삭제 취소",
     "title": "제공업체",
     "subtitle": "모든 프로젝트에서 공유되는 API 제공업체를 관리합니다",
     "add": "제공업체 추가",

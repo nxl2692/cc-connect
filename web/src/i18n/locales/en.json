@@ -392,6 +392,9 @@
     "logLevel": "Log level"
   },
   "globalProviders": {
+    "keySaved": "Key saved. Enter a new key to replace it",
+    "clearKey": "Clear saved key",
+    "undoClearKey": "Undo removal",
     "title": "Providers",
     "subtitle": "Manage shared API providers across all projects",
     "add": "Add Provider",

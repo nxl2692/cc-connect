@@ -392,6 +392,9 @@
     "logLevel": "日志级别"
   },
   "globalProviders": {
+    "keySaved": "已保存密钥，输入新值可替换",
+    "clearKey": "清除已保存的密钥",
+    "undoClearKey": "撤销清除",
     "title": "服务商管理",
     "subtitle": "管理全局共享的 API 服务商，可被所有项目引用",
     "add": "添加服务商",

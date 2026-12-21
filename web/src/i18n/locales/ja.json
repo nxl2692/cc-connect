@@ -392,6 +392,9 @@
     "logLevel": "ログレベル"
   },
   "globalProviders": {
+    "keySaved": "保存済みです。新しいキーを入力すると置き換わります",
+    "clearKey": "保存したキーを削除",
+    "undoClearKey": "削除を取り消す",
     "title": "プロバイダー管理",
     "subtitle": "全プロジェクトで共有できるグローバル API プロバイダーを管理",
     "add": "プロバイダーを追加",

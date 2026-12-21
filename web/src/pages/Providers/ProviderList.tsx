@@ -611,6 +611,7 @@ function ProviderFormModal({
   const [form, setForm] = useState<GlobalProvider>(provider || { name: '' });
   const [saving, setSaving] = useState(false);
   const [showKey, setShowKey] = useState(false);
+  const [clearKey, setClearKey] = useState(false);
   const [perAgent, setPerAgent] = useState<Record<string, AgentConfigEntry>>(() =>
     provider ? buildPerAgentConfigs(provider) : {},
   );
@@ -653,7 +654,8 @@ function ProviderFormModal({
     if (!form.name) return;
     setSaving(true);
     try {
-      const final = multiAgent ? mergePerAgentToForm(form, perAgent) : form;
+      const final = { ...(multiAgent ? mergePerAgentToForm(form, perAgent) : form) };
+      if (isEdit && !clearKey && !final.api_key) delete final.api_key;
       await onSave(final);
     } catch { /* empty */ }
     setSaving(false);
@@ -685,8 +687,8 @@ function ProviderFormModal({
               <Input
                 type={showKey ? 'text' : 'password'}
                 value={form.api_key || ''}
-                onChange={e => set('api_key', e.target.value)}
-                placeholder="sk-..."
+                onChange={e => { set('api_key', e.target.value); setClearKey(false); }}
+                placeholder={isEdit && provider?.api_key_set && !clearKey ? t('globalProviders.keySaved') : 'sk-...'}
                 className="pr-10"
               />
               <button
@@ -697,6 +699,12 @@ function ProviderFormModal({
                 {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
               </button>
             </div>
+            {isEdit && provider?.api_key_set && (
+              <button type="button" onClick={() => { set('api_key', ''); setClearKey(!clearKey); }}
+                className="mt-1 text-xs text-red-600 dark:text-red-400">
+                {t(clearKey ? 'globalProviders.undoClearKey' : 'globalProviders.clearKey')}
+              </button>
+            )}
           </div>
 
           {/* Agent Types */}

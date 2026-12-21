@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -35,8 +36,9 @@ type BridgeServer struct {
 	listening   bool
 	lastError   string
 
-	mu       sync.RWMutex
-	adapters map[string]*bridgeAdapter // platform name → adapter
+	mu         sync.RWMutex
+	adapters   map[string]*bridgeAdapter // platform name → adapter
+	webTickets map[string]time.Time      // short-lived, single-use browser credentials
 
 	enginesMu sync.RWMutex
 	engines   map[string]*bridgeEngineRef // project name → engine ref
@@ -195,6 +197,7 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 		corsOrigins: corsOrigins,
 		insecure:    insecure,
 		adapters:    make(map[string]*bridgeAdapter),
+		webTickets:  make(map[string]time.Time),
 		engines:     make(map[string]*bridgeEngineRef),
 	}
 }
@@ -234,6 +237,11 @@ func (bs *BridgeServer) Start() error {
 		return fmt.Errorf("bridge: listen on %s: %w", addr, err)
 	}
 	server := &http.Server{Addr: addr, Handler: mux}
+	bs.mu.Lock()
+	if bs.webTickets == nil {
+		bs.webTickets = make(map[string]time.Time)
+	}
+	bs.mu.Unlock()
 	bs.stateMu.Lock()
 	bs.server = server
 	bs.listening = true
@@ -302,6 +310,7 @@ func (bs *BridgeServer) setCORS(w http.ResponseWriter, r *http.Request) {
 // Stop shuts down the server and closes all adapter connections.
 func (bs *BridgeServer) Stop() {
 	bs.mu.Lock()
+	bs.webTickets = nil
 	for _, a := range bs.adapters {
 		a.conn.Close()
 	}
@@ -792,7 +801,7 @@ func (bs *BridgeServer) checkOrigin(r *http.Request) bool {
 }
 
 func (bs *BridgeServer) handleWS(w http.ResponseWriter, r *http.Request) {
-	if !bs.authenticate(r) {
+	if !bs.authenticate(r) && !bs.consumeWebTicket(r.URL.Query().Get("ticket")) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -1361,6 +1370,44 @@ func (bs *BridgeServer) authenticate(r *http.Request) bool {
 		return subtle.ConstantTimeCompare([]byte(tok), []byte(bs.token)) == 1
 	}
 	return false
+}
+
+// issueWebTicket gives an authenticated management client a short-lived,
+// single-use bearer capability for a browser WebSocket handshake. It is not
+// bound to the caller's management session; possession authorizes one connect.
+// The long-lived bridge token stays server-side.
+func (bs *BridgeServer) issueWebTicket() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	ticket := base64.RawURLEncoding.EncodeToString(raw[:])
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	if bs.webTickets == nil {
+		return "", fmt.Errorf("bridge is stopping")
+	}
+	now := time.Now()
+	for key, expiry := range bs.webTickets {
+		if !expiry.After(now) {
+			delete(bs.webTickets, key)
+		}
+	}
+	if len(bs.webTickets) >= 1024 {
+		return "", fmt.Errorf("too many outstanding bridge tickets")
+	}
+	bs.webTickets[ticket] = now.Add(30 * time.Second)
+	return ticket, nil
+}
+
+func (bs *BridgeServer) consumeWebTicket(ticket string) bool {
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	expiry, ok := bs.webTickets[ticket]
+	if ok {
+		delete(bs.webTickets, ticket)
+	}
+	return ok && expiry.After(time.Now())
 }
 
 func (bs *BridgeServer) getAdapter(platform string) *bridgeAdapter {
