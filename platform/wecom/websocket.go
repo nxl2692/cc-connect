@@ -53,6 +53,7 @@ type WSPlatform struct {
 	attachmentMergeWindow time.Duration
 	memberDirectory       *wsMemberDirectory
 	queueCards            wsQueueCards
+	groupNativeReply      bool
 	liveProgress          bool
 	autoSendFiles         bool
 	progressBudget        wsProgressBudget
@@ -176,9 +177,11 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 		return nil, err
 	}
 
+	groupNativeReply, _ := opts["group_native_reply"].(bool)
 	liveProgress, _ := opts["live_progress"].(bool)
 	autoSendFiles, _ := opts["auto_send_files"].(bool)
 	return &WSPlatform{
+		groupNativeReply:      groupNativeReply,
 		liveProgress:          liveProgress,
 		autoSendFiles:         autoSendFiles,
 		botID:                 botID,
@@ -516,9 +519,6 @@ func (p *WSPlatform) Reply(ctx context.Context, rctx any, content string) error 
 	if content == "" {
 		return nil
 	}
-	if len(content) > wsStreamMaxBytes {
-		return p.Send(ctx, rctx, content)
-	}
 
 	if err := p.replyStream(ctx, rc, content); err != nil {
 		slog.Error("wecom-ws: reply failed", "user", rc.userID, "error", err)
@@ -560,6 +560,11 @@ func (p *WSPlatform) replyUnauthorized(rc wsReplyContext) {
 // replyStream leaves error logging to the caller, so expected cancellation of a
 // best-effort denial does not also emit the normal Reply error log.
 func (p *WSPlatform) replyStream(ctx context.Context, rc wsReplyContext, content string) error {
+	// Formatting may add spaces. Apply the byte limit to the actual payload.
+	content = repairBoldFlanking(content)
+	if len(content) > wsStreamMaxBytes {
+		return p.sendMarkdown(ctx, rc, content)
+	}
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
 	chatID := rc.chatID
@@ -567,14 +572,14 @@ func (p *WSPlatform) replyStream(ctx context.Context, rc wsReplyContext, content
 		chatID = rc.userID
 	}
 
-	frame := wsStreamFrame(rc.reqID, p.generateReqID("stream"), repairBoldFlanking(content), true)
+	frame := wsStreamFrame(rc.reqID, p.generateReqID("stream"), content, true)
 	if rc.state == nil {
 		return p.writeWithQuota(ctx, frame, quotaTarget{recipient: chatID})
 	}
 	rc.state.mu.Lock()
 	if rc.state.unusable {
 		rc.state.mu.Unlock()
-		return p.Send(ctx, rc, content)
+		return p.sendMarkdown(ctx, rc, content)
 	}
 	defer rc.state.mu.Unlock()
 	if rc.chatType != "group" && !p.liveProgress {
@@ -583,9 +588,7 @@ func (p *WSPlatform) replyStream(ctx context.Context, rc wsReplyContext, content
 	return p.writeAndWaitCallbackAck(ctx, frame, rc)
 }
 
-// Send keeps group follow-ups associated with their triggering callback via
-// aibot_respond_msg. Proactive messages without a callback and private messages
-// continue to use aibot_send_msg. Both paths use markdown format.
+// Send optionally ties group follow-ups to the original callback.
 func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 	rc, ok := rctx.(wsReplyContext)
 	if !ok {
@@ -594,22 +597,26 @@ func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 	if content == "" {
 		return nil
 	}
+	return p.sendMarkdown(ctx, rc, repairBoldFlanking(content))
+}
+
+func (p *WSPlatform) sendMarkdown(ctx context.Context, rc wsReplyContext, content string) error {
 	if rc.chatID == "" {
 		return fmt.Errorf("wecom-ws: chatID is empty, cannot send proactive message")
 	}
 
 	// A callback req_id is also the ACK correlation key. Two concurrent sends
 	// for the same callback must not replace each other's pending ACK channel.
-	callbackReply := rc.chatType == "group" && rc.reqID != ""
+	callbackReply := p.groupNativeReply && rc.chatType == "group" && rc.reqID != "" && rc.state != nil
 	boundReply := callbackReply
-	if callbackReply && rc.state != nil {
+	if callbackReply {
 		rc.state.mu.Lock()
 		defer rc.state.mu.Unlock()
 		boundReply = !rc.state.unusable
 	}
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
-	chunks := splitProactiveMarkdown(repairBoldFlanking(content), 2000)
+	chunks := splitProactiveMarkdown(content, 2000)
 	for i, chunk := range chunks {
 		reqID := p.generateReqID("aibot_send_msg")
 		cmd := "aibot_send_msg"
@@ -634,12 +641,15 @@ func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 			err = p.writeAndWaitCallbackAck(ctx, frame, rc)
 		} else if callbackReply {
 			// A fallback has its own ACK key; never treat its timeout as success.
-			err = p.writeAndWaitAckStrict(ctx, frame, reqID, wsAckTimeout, quotaTarget{recipient: rc.chatID})
+			err = p.writeFallback(ctx, frame, reqID, rc.chatID)
 		} else {
 			err = p.writeAndWaitAck(ctx, frame, reqID, quotaTarget{recipient: rc.chatID})
 		}
 		if err != nil {
 			slog.Error("wecom-ws: send failed", "user", rc.userID, "chunk", i, "error", err)
+			if callbackReply && i > 0 {
+				return fmt.Errorf("wecom-ws: %d chunks delivered before failure: %w: %w", i, core.ErrMaybeDelivered, err)
+			}
 			return err
 		}
 	}
@@ -655,15 +665,18 @@ func (p *WSPlatform) SendCard(ctx context.Context, rctx any, card *core.Card) er
 	if !ok {
 		return fmt.Errorf("wecom-ws: send card: invalid reply context type %T", rctx)
 	}
-	if rc.chatID == "" {
-		return fmt.Errorf("wecom-ws: chatID is empty, cannot send proactive card")
-	}
-
 	cardPayload, err := buildWeComTemplateCard(card)
 	if err != nil {
 		return fmt.Errorf("wecom-ws: build template card: %w", err)
 	}
 
+	return p.sendTemplateCard(ctx, rc, cardPayload, false)
+}
+
+func (p *WSPlatform) sendTemplateCard(ctx context.Context, rc wsReplyContext, cardPayload map[string]any, fallback bool) error {
+	if rc.chatID == "" {
+		return fmt.Errorf("wecom-ws: chatID is empty, cannot send proactive card")
+	}
 	reqID := p.generateReqID("aibot_send_msg")
 	frame := map[string]any{
 		"cmd":     "aibot_send_msg",
@@ -673,6 +686,9 @@ func (p *WSPlatform) SendCard(ctx context.Context, rctx any, card *core.Card) er
 			"msgtype":       "template_card",
 			"template_card": cardPayload,
 		},
+	}
+	if fallback {
+		return p.writeFallback(ctx, frame, reqID, rc.chatID)
 	}
 	if err := p.writeAndWaitAck(ctx, frame, reqID, quotaTarget{recipient: rc.chatID}); err != nil {
 		slog.Error("wecom-ws: send card failed", "user", rc.userID, "error", err)
@@ -713,10 +729,12 @@ func (p *WSPlatform) replyTemplateCard(ctx context.Context, rc wsReplyContext, c
 		return p.writeWithQuota(ctx, frame, quotaTarget{recipient: rc.chatID})
 	}
 	rc.state.mu.Lock()
-	defer rc.state.mu.Unlock()
 	if rc.state.unusable {
-		return errors.New("wecom-ws: callback no longer available for card")
+		rc.state.mu.Unlock()
+		// Keep the task ID and action keys assigned by ReplyQueueChoice.
+		return p.sendTemplateCard(ctx, rc, cardPayload, true)
 	}
+	defer rc.state.mu.Unlock()
 	return p.writeAndWaitCallbackAck(ctx, frame, rc)
 }
 
@@ -889,12 +907,25 @@ func (p *WSPlatform) writeAndWaitCallbackAck(ctx context.Context, frame map[stri
 		if rc.state != nil {
 			rc.state.unusable = true
 		}
-		if result.uncertain {
-			err = fmt.Errorf("%w: %w", core.ErrMaybeDelivered, err)
-		}
-		return fmt.Errorf("wecom-ws: callback reply %s: %w", rc.reqID, err)
+		return fmt.Errorf("wecom-ws: callback reply %s: %w", rc.reqID, deliveryError(result, err))
 	}
 	return result.err
+}
+
+// A fallback uses a fresh request ID and needs a positive ACK. A timeout
+// after writing must not cause the caller to send a duplicate.
+func (p *WSPlatform) writeFallback(ctx context.Context, frame map[string]any, reqID, chatID string) error {
+	return deliveryError(p.writeAndWaitResult(ctx, frame, reqID, wsAckTimeout, quotaTarget{recipient: chatID}))
+}
+
+func deliveryError(result wsAckResult, err error) error {
+	if err == nil {
+		err = result.err
+	}
+	if result.uncertain && err != nil {
+		return fmt.Errorf("%w: %w", core.ErrMaybeDelivered, err)
+	}
+	return err
 }
 
 func (p *WSPlatform) writeAndWaitAckStrict(ctx context.Context, frame map[string]any, reqID string, timeout time.Duration, targets ...quotaTarget) error {

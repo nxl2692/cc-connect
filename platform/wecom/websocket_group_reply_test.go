@@ -3,12 +3,14 @@ package wecom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/chenhg5/cc-connect/core"
 	"github.com/gorilla/websocket"
 )
 
@@ -38,6 +40,7 @@ func TestWSGroupReply_FollowupsKeepOriginatingMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, messages := newCapturedWSPlatform()
+	p.groupNativeReply = true
 	p.conn = conn
 	readerDone := make(chan struct{})
 	go func() {
@@ -94,7 +97,7 @@ func TestWSGroupReply_FollowupsKeepOriginatingMessage(t *testing.T) {
 }
 
 func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
-	for _, mode := range []string{"timeout", "cancel"} {
+	for _, mode := range []string{"timeout", "cancel", "fallback-cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			firstCtx, cancelFirst := context.WithCancel(context.Background())
 			defer cancelFirst()
@@ -110,7 +113,7 @@ func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
 				if err := conn.ReadJSON(&first); err != nil {
 					return
 				}
-				if mode == "cancel" {
+				if mode != "timeout" {
 					cancelFirst()
 				}
 				// Hold the old ACK until the next message has been sent.
@@ -129,6 +132,7 @@ func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
 				t.Fatal(err)
 			}
 			p, messages := newCapturedWSPlatform()
+			p.groupNativeReply = true
 			p.conn = conn
 			readerDone := make(chan struct{})
 			go func() {
@@ -156,12 +160,16 @@ func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
 			if mode == "cancel" {
 				first, next = p.Send, p.Reply
 			}
-			if err := first(firstCtx, replyCtx, "first answer"); err == nil {
-				t.Fatal("missing ACK must return an error")
+			if mode == "fallback-cancel" {
+				replyCtx.(wsReplyContext).state.unusable = true
+				first = p.Send
+			}
+			if err := first(firstCtx, replyCtx, "first answer"); !errors.Is(err, core.ErrMaybeDelivered) {
+				t.Fatalf("missing ACK after write must mark delivery uncertain: %v", err)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			if err := next(ctx, replyCtx, "next answer"); err == nil || !strings.Contains(err.Error(), "40001") {
+			if err := next(ctx, replyCtx, "next answer"); err == nil || errors.Is(err, core.ErrMaybeDelivered) || !strings.Contains(err.Error(), "40001") {
 				t.Fatalf("late ACK hid the next message's rejection: %v", err)
 			}
 			select {
@@ -173,5 +181,53 @@ func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
 				t.Fatal("fallback message missing")
 			}
 		})
+	}
+}
+
+func TestWSGroupReply_PartialDelivery(t *testing.T) {
+	f := newWSQuotaFixture(t, quotaOptions(1, 100))
+	f.p.groupNativeReply = true
+	rc := wsReplyContext{chatType: "group", chatID: "g", reqID: "callback", state: &wsReplyState{}}
+	err := f.p.Send(shortQuotaContext(t), rc, strings.Repeat("x", 2001))
+	if !errors.Is(err, core.ErrMaybeDelivered) || !errors.Is(err, context.DeadlineExceeded) || f.count("aibot_respond_msg") != 1 {
+		t.Fatalf("failure after one accepted chunk must prevent retrying the whole message: %v", err)
+	}
+}
+
+func TestWSGroupReply_RepairedSizeAndDefaultRouting(t *testing.T) {
+	f := newWSQuotaFixture(t, quotaOptions(30, 100))
+	rc := wsReplyContext{chatType: "group", chatID: "g", reqID: "callback", state: &wsReplyState{}}
+	content := "**说明（附录）**内容"
+	content += strings.Repeat("x", wsStreamMaxBytes-len(content))
+	if err := f.p.Reply(t.Context(), rc, content); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var joined strings.Builder
+	for _, frame := range f.frames {
+		var body struct{ Markdown struct{ Content string } }
+		if err := json.Unmarshal(frame.Body, &body); err != nil || frame.Cmd != "aibot_send_msg" || len(body.Markdown.Content) > 2000 {
+			t.Fatalf("expected proactive chunks after repair, got %s (%d bytes)", frame.Cmd, len(frame.Body))
+		}
+		joined.WriteString(body.Markdown.Content)
+	}
+	if joined.String() != repairBoldFlanking(content) {
+		t.Fatal("chunking changed the repaired answer")
+	}
+}
+
+func TestWSGroupReply_RetiredCallbackKeepsQueueButtons(t *testing.T) {
+	f := newWSQuotaFixture(t, quotaOptions(10, 100))
+	rc := wsReplyContext{chatType: "group", chatID: "g", userID: "alice", reqID: "callback", state: &wsReplyState{unusable: true}}
+	card := core.NewCard().Title("Busy", "blue").Buttons(core.DefaultBtn("Keep", "1"), core.PrimaryBtn("Supplement", "2")).Build()
+	if err := f.p.ReplyQueueChoice(t.Context(), rc, "choice", card); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	frame := f.frames[0]
+	if frame.Cmd != "aibot_send_msg" || frame.Headers.ReqID == rc.reqID || !strings.Contains(string(frame.Body), `"chatid":"g"`) || strings.Count(string(frame.Body), queueKeyPrefix+queueTaskPrefix) != 2 {
+		t.Fatalf("lost queue routing after fallback: %s", frame.Body)
 	}
 }

@@ -1675,6 +1675,7 @@ app_secret = "your-feishu-app-secret"
 # bot_id = "your-bot-id"
 # bot_secret = "your-bot-secret"
 # ws_url = "wss://your-wecom-host:port/im_openws?bizid=10001"  # optional / 可选：私有化部署 WebSocket 地址，留空默认公有云 wss://openws.work.weixin.qq.com
+# group_native_reply = false  # Link group follow-ups to the original message / 群聊后续文字回复引用原消息
 # live_progress = false  # With display.final_only, show live progress and send the answer separately / 仅发最终结果模式下原地刷新长任务进度，单独发送答案
 # auto_send_files = false  # Send generated files to the original chat / 将本轮生成的成品作为附件发回原会话
 # attachment_merge_window_ms = 3000  # Merge a standalone upload with its next instruction; 0 disables merging / 单独上传附件后等待说明的时间，0 关闭合并
