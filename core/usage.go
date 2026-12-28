@@ -156,6 +156,8 @@ type UsageSnapshot struct {
 	SampledAt          time.Time   `json:"sampled_at"`
 	WindowSeconds      int         `json:"window_seconds"`
 	UsingUsers         int         `json:"using_users"`
+	RunningUsers       int         `json:"running_users"`
+	QueuedUsers        int         `json:"queued_users"`
 	RecentUsers        int         `json:"recent_users"`
 	ProcessingSessions int         `json:"processing_sessions"`
 	QueuedMessages     int         `json:"queued_messages"`
@@ -212,7 +214,7 @@ func (s *usageSummary) collect(project string, e *Engine, now time.Time) {
 	// disappear immediately rather than leaving a separate stale counter.
 	for _, state := range e.usage.observedStates() {
 		state.mu.Lock()
-		if !state.stopped {
+		if !state.stopped || state.restartQueuedOnExit {
 			for _, q := range state.pendingMessages {
 				if q.userID != "" && q.msgPlatform != "" {
 					person := usagePerson{identity: usageIdentity{q.msgPlatform, q.userID}, name: q.userName}
@@ -241,6 +243,12 @@ func (m *ManagementServer) usageSnapshot(now time.Time) UsageSnapshot {
 		if inUse {
 			result.UsingUsers++
 		}
+		if user.ProcessingSessions > 0 {
+			result.RunningUsers++
+		}
+		if user.QueuedMessages > 0 {
+			result.QueuedUsers++
+		}
 		if recent {
 			result.RecentUsers++
 		}
@@ -266,11 +274,28 @@ func (m *ManagementServer) usageSnapshot(now time.Time) UsageSnapshot {
 	return result
 }
 
-func (m *ManagementServer) handleUsage(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		mgmtError(w, http.StatusMethodNotAllowed, "GET only")
-		return
+func (m *ManagementServer) handleUsage(summaryOnly bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if m.token == "" {
+			mgmtError(w, http.StatusForbidden, "live usage requires a management token")
+			return
+		}
+		if r.Method != http.MethodGet {
+			mgmtError(w, http.StatusMethodNotAllowed, "GET only")
+			return
+		}
+		snapshot := m.usageSnapshot(time.Now())
+		if summaryOnly {
+			mgmtJSON(w, http.StatusOK, map[string]int{
+				"active_users":     snapshot.UsingUsers,
+				"running_users":    snapshot.RunningUsers,
+				"queued_users":     snapshot.QueuedUsers,
+				"running_requests": snapshot.ProcessingSessions,
+				"queued_requests":  snapshot.QueuedMessages,
+			})
+			return
+		}
+		mgmtJSON(w, http.StatusOK, snapshot)
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	mgmtJSON(w, http.StatusOK, m.usageSnapshot(time.Now()))
 }

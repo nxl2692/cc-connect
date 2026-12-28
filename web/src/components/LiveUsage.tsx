@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { Activity, Users, RefreshCw, Circle, Clock3, ListOrdered, Search, AlertCircle } from 'lucide-react';
+import { Activity, Users, UserRoundCog, ContactRound, RefreshCw, Circle, Clock3, ListOrdered, Search, AlertCircle } from 'lucide-react';
+import { ApiError } from '@/api/client';
 import { getUsage, type UsageSnapshot } from '@/api/status';
 
 const REFRESH_MS = 2000;
@@ -30,8 +31,11 @@ export default function LiveUsage() {
       try {
         const next = await getUsage(controller.signal);
         if (!disposed) { setData(next); setFailed(false); }
-      } catch {
-        if (!disposed) setFailed(true);
+      } catch (error) {
+        if (!disposed) {
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) setData(null);
+          setFailed(true);
+        }
       } finally {
         clearTimeout(timeout);
         if (!disposed) {
@@ -58,6 +62,8 @@ export default function LiveUsage() {
   const visible = expanded ? filtered : filtered.slice(0, 8);
   const stats = [
     { key: 'using', value: data?.using_users, icon: Users, accent: true },
+    { key: 'runningUsers', value: data?.running_users, icon: UserRoundCog },
+    { key: 'queuedUsers', value: data?.queued_users, icon: ContactRound },
     { key: 'recent', value: data?.recent_users, icon: Clock3 },
     { key: 'processing', value: data?.processing_sessions, icon: Activity },
     { key: 'queued', value: data?.queued_messages, icon: ListOrdered },
@@ -80,7 +86,7 @@ export default function LiveUsage() {
             <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} />
           </button>
         </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-5">
+        <div className="grid grid-cols-2 md:grid-cols-3 2xl:grid-cols-6 gap-3 mt-5">
           {stats.map(({ key, value, icon: Icon, accent }) => (
             <div key={key} className={`rounded-xl p-4 ${accent ? 'bg-accent/10 border border-accent/15' : 'bg-gray-50/90 dark:bg-white/[0.025] border border-gray-100 dark:border-white/[0.04]'}`}>
               <div className="flex items-center justify-between gap-2">
@@ -123,7 +129,7 @@ export default function LiveUsage() {
         </table>
       </div>
       <div className="px-5 sm:px-6 py-3 flex items-center justify-between flex-wrap gap-2 border-t border-gray-100 dark:border-white/[0.06] text-[11px] text-gray-400">
-        <span aria-live="polite">{data ? t('usage.updated', { time: clock(data.sampled_at) }) : t('usage.loading')}</span>
+        <span aria-live="polite">{data ? t('usage.updated', { time: clock(data.sampled_at) }) : t(failed ? 'usage.unavailable' : 'usage.loading')}</span>
         {filtered.length > 8 && <button type="button" onClick={() => setExpanded(!expanded)} className="text-accent hover:underline">{t(expanded ? 'usage.collapse' : 'usage.showAll', { count: filtered.length })}</button>}
       </div>
     </section>

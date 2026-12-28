@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,7 +80,7 @@ func TestUsageSnapshot_DeduplicatesUsersAcrossProjectsAndChats(t *testing.T) {
 	usageTestTurn(t, a, "test:group1:bob", "bob", "test", now)
 	usageTestTurn(t, b, "other:group:alice", "alice", "other", now)
 	got := m.usageSnapshot(now)
-	if got.UsingUsers != 3 || got.RecentUsers != 3 || got.ProcessingSessions != 5 || len(got.Users) != 3 {
+	if got.UsingUsers != 3 || got.RunningUsers != 3 || got.QueuedUsers != 0 || got.RecentUsers != 3 || got.ProcessingSessions != 5 || len(got.Users) != 3 {
 		t.Fatalf("incorrect distinct-user counts: %+v", got)
 	}
 	for _, user := range got.Users {
@@ -124,7 +125,7 @@ func TestUsageSnapshot_CompletedSessionsAndAutomatedTurnsDoNotCountAsPeople(t *t
 func TestUsageSnapshot_QueueCancellationAndUnknownSenders(t *testing.T) {
 	now := time.Now()
 	e := usageTestEngine(t, "test")
-	m := NewManagementServer(0, "", nil)
+	m := NewManagementServer(0, "test-token", nil)
 	m.RegisterEngine("test", e)
 	e.usage.record(&Message{Platform: "test", UserName: "Unknown"}, now)
 	e.usage.record(&Message{Platform: "test", UserID: "queued", UserName: "Queued person"}, now)
@@ -133,9 +134,23 @@ func TestUsageSnapshot_QueueCancellationAndUnknownSenders(t *testing.T) {
 	}}
 	e.interactiveStates["shared"] = state
 	e.usage.observeState("shared", state)
-	if got := m.usageSnapshot(now); got.UsingUsers != 1 || got.QueuedMessages != 2 || got.RecentUsers != 1 {
+	if got := m.usageSnapshot(now); got.UsingUsers != 1 || got.QueuedUsers != 1 || got.RunningUsers != 0 || got.QueuedMessages != 2 || got.RecentUsers != 1 {
 		t.Fatalf("queue deduplication incorrect: %+v", got)
 	}
+	session, gen := usageTestTurn(t, e, "test:other", "queued", "test", now)
+	req := httptest.NewRequest("GET", "/api/v1/usage/live", nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	w := httptest.NewRecorder()
+	m.buildHandler(http.NewServeMux()).ServeHTTP(w, req)
+	var summary struct{ Data map[string]int }
+	want := map[string]int{"active_users": 1, "running_users": 1, "queued_users": 1, "running_requests": 1, "queued_requests": 2}
+	if err := json.Unmarshal(w.Body.Bytes(), &summary); err != nil || !maps.Equal(summary.Data, want) {
+		t.Fatalf("expected counts only: %s", w.Body.String())
+	}
+	if got := m.usageSnapshot(now); got.RunningUsers != 1 || got.QueuedUsers != 1 || got.UsingUsers != 1 {
+		t.Fatalf("a person both running and queued was counted twice: %+v", got)
+	}
+	session.Unlock(gen)
 	state.mu.Lock()
 	state.stopped = true
 	state.mu.Unlock()
@@ -147,11 +162,20 @@ func TestUsageSnapshot_QueueCancellationAndUnknownSenders(t *testing.T) {
 func TestManagementUsage_AuthenticationMethodsAndEmptySnapshot(t *testing.T) {
 	m := NewManagementServer(0, "private-test-token", nil)
 	handler := m.buildHandler(http.NewServeMux())
+	noToken := NewManagementServer(0, "", nil).buildHandler(http.NewServeMux())
+	for _, path := range []string{"/api/v1/usage", "/api/v1/usage/live"} {
+		w := httptest.NewRecorder()
+		noToken.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s without configured token: %d", path, w.Code)
+		}
+	}
 	for _, tc := range []struct {
 		method, token string
 		code          int
 	}{
 		{"GET", "", http.StatusUnauthorized},
+		{"GET", "wrong", http.StatusUnauthorized},
 		{"POST", "private-test-token", http.StatusMethodNotAllowed},
 		{"GET", "private-test-token", http.StatusOK},
 	} {

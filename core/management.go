@@ -249,7 +249,8 @@ func (m *ManagementServer) buildHandler(mux *http.ServeMux) http.Handler {
 
 	// System
 	mux.HandleFunc(prefix+"/status", m.wrap(m.handleStatus))
-	mux.HandleFunc(prefix+"/usage", m.wrap(m.handleUsage))
+	mux.HandleFunc(prefix+"/usage", m.wrap(m.handleUsage(false)))
+	mux.HandleFunc(prefix+"/usage/live", m.wrap(m.handleUsage(true)))
 	mux.HandleFunc(prefix+"/restart", m.wrap(m.handleRestart))
 	mux.HandleFunc(prefix+"/reload", m.wrap(m.handleReload))
 	mux.HandleFunc(prefix+"/config", m.wrap(m.handleConfig))

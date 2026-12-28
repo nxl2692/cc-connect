@@ -25,6 +25,8 @@ export interface UsageSnapshot {
   sampled_at: string;
   window_seconds: number;
   using_users: number;
+  running_users: number;
+  queued_users: number;
   recent_users: number;
   processing_sessions: number;
   queued_messages: number;

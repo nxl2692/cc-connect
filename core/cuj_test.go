@@ -192,7 +192,10 @@ func TestCUJ_I1_LiveUsageAcrossStartupQueueAndCompletion(t *testing.T) {
 		t.Helper()
 		env.waitFor("live usage counts", 3*time.Second, func() bool {
 			snapshot := usageTestRead(t, srv.URL)
-			return snapshot.UsingUsers == using && snapshot.RecentUsers == recent && snapshot.ProcessingSessions == processing && snapshot.QueuedMessages == queued
+			// This chat has one running request and at most one queued request per sender.
+			return snapshot.UsingUsers == using && snapshot.RecentUsers == recent &&
+				snapshot.RunningUsers == processing && snapshot.QueuedUsers == queued &&
+				snapshot.ProcessingSessions == processing && snapshot.QueuedMessages == queued
 		})
 	}
 	// User action 1: Alice starts a request while external agent startup waits.
