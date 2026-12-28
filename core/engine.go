@@ -372,6 +372,7 @@ var RestartCh = make(chan RestartRequest, 1)
 // DisplayCfg controls how intermediate messages are surfaced.
 // A value of -1 means "use default", 0 means "no truncation".
 type DisplayCfg struct {
+	FinalOnly        bool   // terminal IM answers; management progress remains available
 	Mode             string // "full" (default), "compact", or "quiet" — thinking/tool visibility
 	CardMode         string // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	ThinkingMessages bool
@@ -398,24 +399,28 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
-	permissionReview      atomic.Pointer[permissionReviewPolicy]
-	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
-	runtimeConfigGen      atomic.Uint64
-	name                  string
-	agent                 Agent
-	platformsMu           sync.RWMutex
-	platforms             []Platform
-	sessions              *SessionManager
-	ctx                   context.Context
-	cancel                context.CancelFunc
-	i18n                  *I18n
-	speech                SpeechCfg
-	tts                   *TTSCfg
-	display               DisplayCfg
-	injectSender          bool
-	sentAtCfg             atomic.Pointer[sentAtConfig]
-	attachmentSendEnabled bool
-	startedAt             time.Time
+	busyMessageAsk         atomic.Bool
+	usage                  usageTracker
+	progress               progressStore
+	generatedFileLimit     atomic.Int64
+	permissionReview       atomic.Pointer[permissionReviewPolicy]
+	modelMu                sync.Mutex // serializes runtime model/effort updates within this worker
+	runtimeConfigGen       atomic.Uint64
+	name                   string
+	agent                  Agent
+	platformsMu            sync.RWMutex
+	platforms              []Platform
+	sessions               *SessionManager
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	i18n                   *I18n
+	speech                 SpeechCfg
+	tts                    *TTSCfg
+	display                DisplayCfg
+	injectSender           bool
+	sentAtCfg              atomic.Pointer[sentAtConfig]
+	attachmentSendDisabled atomic.Bool
+	startedAt              time.Time
 
 	providerSaveFunc        func(providerName string) error
 	providerAddSaveFunc     func(p ProviderConfig) error
@@ -650,6 +655,10 @@ type workspaceInitFlow struct {
 // The message is NOT sent to agent stdin at queue time; the event loop
 // sends it after the current turn completes to avoid mid-turn interference.
 type queuedMessage struct {
+	choice                  *queueChoice
+	progressKey             string
+	queuedAt                time.Time
+	chatName                string
 	receiptSent             <-chan struct{}
 	steerWhenReady          bool
 	accepted                <-chan struct{}
@@ -691,6 +700,9 @@ func (h *typingStopHandle) Stop() {
 
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
+	liveProgress           *turnProgress
+	queueChoices           map[string]*queueChoice
+	queueChoiceOrder       []string
 	goalMu                 sync.Mutex // serializes explicit native-goal commands
 	goalSessionStore       *SessionManager
 	agentSession           AgentSession
@@ -714,6 +726,8 @@ type interactiveState struct {
 	platform                 Platform
 	replyCtx                 any
 	currentMessageID         string
+	currentTaskID            string
+	currentTaskGeneration    uint64
 	currentActorID           string
 	currentTaskSessionKey    string
 	lastRecallProbeMessageID string
@@ -905,7 +919,11 @@ func (s *interactiveState) setBackgroundState(background bool, laneID int) {
 	if background && laneID > 0 {
 		s.mu.Lock()
 		s.laneID = laneID
+		t := s.liveProgress
 		s.mu.Unlock()
+		if t != nil {
+			go t.background()
+		}
 	}
 }
 
@@ -1105,7 +1123,6 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		ctx:                        ctx,
 		cancel:                     cancel,
 		i18n:                       NewI18n(lang),
-		attachmentSendEnabled:      true,
 		display:                    DisplayCfg{Mode: "full", ThinkingMessages: true, ThinkingMaxLen: defaultThinkingMaxLen, ToolMaxLen: defaultToolMaxLen, ToolMessages: true, CardMode: "legacy"},
 		commands:                   NewCommandRegistry(),
 		skills:                     NewSkillRegistry(),
@@ -1436,7 +1453,7 @@ type sentAtConfig struct {
 
 // SetAttachmentSendEnabled controls whether side-channel image/file delivery is allowed.
 func (e *Engine) SetAttachmentSendEnabled(v bool) {
-	e.attachmentSendEnabled = v
+	e.attachmentSendDisabled.Store(!v)
 }
 
 // SetObserveConfig enables terminal session observation.
@@ -3175,6 +3192,7 @@ func (e *Engine) Stop() error {
 	for k, v := range e.interactiveStates {
 		states[k] = v
 		delete(e.interactiveStates, k)
+		e.usage.observeState(k, nil)
 	}
 	e.interactiveMu.Unlock()
 
@@ -3466,6 +3484,9 @@ func (e *Engine) removeQueuedMessageByID(messageID string) (string, bool) {
 		removed := false
 		for _, queued := range pending {
 			if queued.messageID == messageID {
+				if queued.choice != nil {
+					queued.choice.status = queueChoiceExpired
+				}
 				e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskFailed)
 				removed = true
 				continue
@@ -3535,6 +3556,7 @@ func (e *Engine) noteUserMessageAccepted(interactiveKey string, timeMs int64) {
 		return
 	}
 	state.mu.Lock()
+	ensureQueueTaskIdentityLocked(state)
 	if timeMs > state.currentTurnUserMessageTimeMs {
 		state.currentTurnUserMessageTimeMs = timeMs
 	}
@@ -3934,7 +3956,10 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 
 	// Resolve aliases on user text BEFORE merging ExtraContent, so reply
 	// quotes and platform context survive alias resolution (PR #420 fix).
-	content = e.resolveAlias(content)
+	if msg.QueueChoiceID == "" {
+		e.usage.record(msg, time.Now())
+		content = e.resolveAlias(content)
+	}
 	if msg.ExtraContent != "" {
 		if content == "" {
 			msg.Content = msg.ExtraContent
@@ -4112,7 +4137,10 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		return
 	}
 
-	// Permission responses bypass the session lock.
+	// Explicit queue choices take precedence over pending questions.
+	if e.handleQueueChoice(p, msg, content, interactiveKey, sessions) {
+		return
+	}
 	// Must be after workspace resolution so interactiveKey is correct.
 	// A web message aimed at a session that is not active answers that
 	// session's side run, never a prompt of the chat's active turn.
@@ -4214,7 +4242,7 @@ func (e *Engine) dispatchAgentMessage(p Platform, msg *Message, agent Agent, ses
 	// Ensure an interactiveState entry exists before taking the session lock.
 	// Without this, concurrent messages can observe the session as busy during
 	// startup but still find no state to queue into.
-	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
+	e.ensureQueueState(interactiveKey, p, msg.ReplyCtx, session, agent)
 	var lockGen uint64
 	if gen, locked := session.TryLock(); locked {
 		lockGen = gen
@@ -4284,7 +4312,7 @@ func (e *Engine) dispatchAgentMessage(p Platform, msg *Message, agent Agent, ses
 		}
 		// Session is busy — try to queue the message for the running turn
 		// so the agent processes it immediately after the current turn ends.
-		if e.queueMessageForBusySession(p, msg, interactiveKey) {
+		if e.enqueueBusyInput(p, msg, interactiveKey, false, MsgMessageQueued, session, sessions) {
 			// Race guard: the drain loop in processInteractiveMessageWith may
 			// have just finished (session unlocked) between our TryLock failure
 			// and the queue append. Re-try TryLock — if it succeeds, no one is
@@ -4345,7 +4373,8 @@ sessionLocked:
 	// processor so messages arriving during session startup can be queued
 	// instead of dropped (issue #565). This is still needed after idle auto-
 	// reset because cleanupInteractiveState may remove the early placeholder.
-	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
+	e.ensureQueueState(interactiveKey, p, msg.ReplyCtx, session, agent)
+	e.usage.begin(msg, session, lockGen, time.Now())
 	e.noteUserMessageAccepted(interactiveKey, msg.UserMessageTimeMs)
 	runMessageAccepted(msg)
 	slog.Debug("user message accepted for processing",
@@ -4617,12 +4646,19 @@ func (e *Engine) queueMessageForBusySessionWithNotice(p Platform, msg *Message, 
 // The placeholder has agentSession==nil; getOrCreateInteractiveStateWith will
 // replace it with a fully initialized state once the agent process is spawned.
 func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, replyCtx any) {
+	e.ensureQueueState(key, p, replyCtx, nil, nil)
+}
+func (e *Engine) ensureQueueState(key string, p Platform, replyCtx any, session *Session, agent Agent) {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 	if state := e.interactiveStates[key]; state != nil {
 		state.mu.Lock()
 		// A dead-process restart keeps its queue. An explicit reset drops
 		// it, so messages for the new session need a separate placeholder.
+		if state.agentSession == nil && session != nil {
+			state.busySession = session
+			state.agent = agent
+		}
 		acceptsQueued := !state.stopped || state.restartQueuedOnExit
 		state.mu.Unlock()
 		if acceptsQueued {
@@ -4630,10 +4666,13 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 		}
 	}
 	e.interactiveStates[key] = &interactiveState{
+		busySession:      session,
+		agent:            agent,
 		platform:         p,
 		replyCtx:         replyCtx,
 		eventsNeedResync: true,
 	}
+	e.usage.observeState(key, e.interactiveStates[key])
 }
 
 // drainOrphanedQueue is called when a message was queued but the drain loop
@@ -4703,8 +4742,11 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			state.mu.Unlock()
 			return
 		}
-		first := state.pendingMessages[0]
-		state.pendingMessages = state.pendingMessages[1:]
+		first, ready := e.popReadyQueuedMessageLocked(state)
+		if !ready {
+			state.mu.Unlock()
+			return
+		}
 		state.mu.Unlock()
 		if !session.ownsBusyLock(lockGen) {
 			state.mu.Lock()
@@ -4740,6 +4782,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			ownerKey = laneKey
 			msg.LaneKey = laneKey
 		}
+		e.usage.beginQueued(first, session, lockGen, time.Now())
 		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, ownerKey, lockGen)
 		unlocked = true
 		return
@@ -5598,8 +5641,14 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 
 	turnStart := time.Now()
+	e.progress.begin(msg, session, lockGen, turnStart)
+	defer func() { e.progress.end(session, lockGen, time.Now()) }()
 
 	e.i18n.DetectAndSet(msg.Content)
+	// Session startup and resume can take longer than the first progress
+	// delay. Attach to this accepted turn before waiting on the agent.
+	progress := e.startTurnProgress(p, msg.ReplyCtx, turnStart)
+	defer func() { progress.finish(e.i18n.T(MsgExecutionStopped), "") }()
 
 	// Use the agent override when available (multi-workspace mode)
 	var agentOverride Agent
@@ -5688,6 +5737,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		session.ClearAgentPrompt()
 		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		message := e.i18n.T(MsgFailedToStartAgentSession)
+		e.progress.observe(session, lockGen, Event{Type: EventError, Content: message}, time.Now())
 		var userErr UserFacingError
 		if errors.As(state.startErr, &userErr) {
 			if guidance := userErr.UserMessage(); guidance != "" {
@@ -5698,7 +5748,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			e.finishBackgroundError(state, sessions, session, message)
 		} else {
 			sessions.SetLaneStatus(state.laneKeySnapshot(), LaneStatusFailed, "")
-			e.reply(p, msg.ReplyCtx, message)
+			if !progress.finish(e.i18n.T(MsgProgressFailed), message) {
+				e.reply(p, msg.ReplyCtx, message)
+			}
 		}
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("failed to start agent session"))
 		return
@@ -5760,13 +5812,14 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	as := state.agentSession // capture under lock to avoid race with cleanup
 	state.mu.Unlock()
 
+	sender, files := e.fileTurn(p, as)
 	// Run Send concurrently with processInteractiveEvents. Some agents block inside
 	// Send until the prompt turn finishes (e.g. ACP session/prompt); they may emit
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
 		session.RecordAgentPrompt(promptContent, len(msg.Images) > 0 || len(msg.Files) > 0)
-		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
+		err := e.sendInteractiveAgent(sender, promptContent, msg.MessageID, msg.Images, msg.Files,
 			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
@@ -5805,7 +5858,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}
 	}()
 
-	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen)
+	e.runInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen, progress, files)
 	e.settleLaneAfterTurn(state, sessions)
 	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
@@ -6008,6 +6061,8 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 		return
 	}
 	existing.mu.Lock()
+	newState.currentTaskID = existing.currentTaskID
+	newState.currentTaskGeneration = existing.currentTaskGeneration
 	if existing.currentTurnUserMessageTimeMs > newState.currentTurnUserMessageTimeMs {
 		newState.currentTurnUserMessageTimeMs = existing.currentTurnUserMessageTimeMs
 	}
@@ -6039,6 +6094,7 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 		}
 		existing.committedVoiceSlots = nil
 	}
+	adoptQueueChoicesLocked(existing, newState)
 	existing.mu.Unlock()
 }
 
@@ -6074,6 +6130,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
+	defer func() { e.usage.observeState(sessionKey, e.interactiveStates[sessionKey]) }()
 	// A reset can replace the Session while this turn waits for the old
 	// process to close or for interactiveMu. The check must share the reset's
 	// lock, otherwise an old turn can install a process after /new or /cancel.
@@ -6154,6 +6211,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		// continues outputting while new agent starts (issue #327).
 		_ = e.closeAgentSessionWithTimeout(sessionKey, state.agentSession, &state.harnessIDs, state.platform, state.replyCtx)
 		delete(e.interactiveStates, sessionKey)
+		e.usage.observeState(sessionKey, nil)
 	}
 
 	// Select the agent to use for this session
@@ -6602,8 +6660,13 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 					lastCompletedUserMessageTimeMs: state.lastCompletedUserMessageTimeMs,
 					committedVoiceSlots:            state.committedVoiceSlots}
 				state.committedVoiceSlots = nil
+				placeholder.agent = state.agent
+				placeholder.workspaceDir = state.workspaceDir
+				placeholder.laneKey = state.laneKey
+				adoptQueueChoicesLocked(state, placeholder)
 				state.mu.Unlock()
 				e.interactiveStates[sessionKey] = placeholder
+				e.usage.observeState(sessionKey, placeholder)
 				e.interactiveMu.Unlock()
 				for _, q := range dropped {
 					e.abandonQueuedReceipt(&q)
@@ -6617,6 +6680,7 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 			}
 			state.mu.Unlock()
 			delete(e.interactiveStates, sessionKey)
+			e.usage.observeState(sessionKey, nil)
 			e.interactiveMu.Unlock()
 			for _, q := range dropped {
 				e.abandonQueuedReceipt(&q)
@@ -6627,6 +6691,7 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 		state.mu.Unlock()
 	}
 	delete(e.interactiveStates, sessionKey)
+	e.usage.observeState(sessionKey, nil)
 	e.interactiveMu.Unlock()
 	return closeErr
 }
@@ -6764,6 +6829,7 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 			e.interactiveStates[sessionKey] = placeholder
 		} else {
 			delete(e.interactiveStates, sessionKey)
+			e.usage.observeState(sessionKey, nil)
 		}
 	}
 	e.interactiveMu.Unlock()
@@ -7752,6 +7818,20 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
 	state.mu.Lock()
+	p := state.platform
+	state.mu.Unlock()
+	progress := e.startTurnProgress(p, replyCtx, turnStart)
+	e.runInteractiveEvents(state, session, sessions, sessionKey, msgID, turnStart, stopTypingFn, sendDone, replyCtx, lockGen, progress, nil)
+}
+
+func (e *Engine) runInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64, progress *turnProgress, files GeneratedFileTurn) {
+	state.bindProgress(progress)
+	defer func() {
+		if files != nil {
+			files.Close()
+		}
+	}()
+	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
 	state.mu.Unlock()
@@ -7854,7 +7934,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardThinkingText string        // latest thinking text
 	var cardAnswerText strings.Builder // accumulated answer text
 
-	if scp, ok := state.platform.(StreamingCardPlatform); ok && !state.backgroundState() {
+	if scp, ok := state.platform.(StreamingCardPlatform); ok && !e.display.FinalOnly && !state.backgroundState() {
 		if sc, err := scp.CreateStreamingCard(e.ctx, state.replyCtx); err != nil {
 			slog.Warn("streaming card creation failed, falling back to normal messages", "error", err)
 		} else {
@@ -7874,10 +7954,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// resetNarration reads the narration setting for a turn: /display can
 	// switch the mode between the turns of one loop.
 	resetNarration := func() {
-		narrationMode = e.narrationInProgress()
+		narrationMode = !e.display.FinalOnly && e.narrationInProgress()
 		lastNarration = ""
 		previewCfg = e.streamPreview
-		if narrationMode {
+		if narrationMode || e.display.FinalOnly {
 			previewCfg.Enabled = false
 		}
 	}
@@ -7912,10 +7992,18 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		return
 	}
 
+	defer func() { progress.finish(e.i18n.T(MsgExecutionStopped), "") }()
+	sendTerminal := func(p Platform, text string) error {
+		if progress.finish(e.i18n.T(MsgProgressFailed), text) {
+			return nil
+		}
+		return e.sendWithError(p, replyCtx, text)
+	}
+
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
 	// is only needed when the platform doesn't support cards or card creation failed.
-	if e.instantReply.Enabled && streamCard == nil && !state.backgroundState() {
+	if e.instantReply.Enabled && !e.display.FinalOnly && streamCard == nil && !state.backgroundState() {
 		replyContent := e.instantReply.Content
 		if replyContent == "" {
 			replyContent = e.i18n.T(MsgStarting)
@@ -8012,6 +8100,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				e.kickBusySteerDispatcher(state, session, sessions)
 			}
 			if err != nil {
+				e.progress.observe(session, lockGen, Event{Type: EventError, Error: err}, time.Now())
 				slog.Error("failed to send prompt", "error", err, "session_key", sessionKey)
 				sp.discard()
 				if stopTyping != nil {
@@ -8041,13 +8130,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Unlock()
 				if state.backgroundState() {
 					e.finishBackgroundError(state, sessions, session, userMsg)
-				} else if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
+				} else if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(sendTerminal(p, userMsg))); err != nil {
 					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
 				}
 				return
 			}
 			continue
 		case <-idleCh:
+			e.progress.observe(session, lockGen, Event{Type: EventError, Content: "agent session timed out (no response)"}, time.Now())
 			slog.Error("agent session idle timeout: no events for too long, killing session",
 				"session_key", sessionKey, "timeout", e.eventIdleTimeout, "elapsed", time.Since(turnStart))
 			cp.Finalize(ProgressCardStateFailed)
@@ -8061,7 +8151,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if state.backgroundState() {
 				e.finishBackgroundError(state, sessions, session, timeoutMsg)
 			} else {
-				e.send(p, replyCtx, timeoutMsg)
+				sendTerminal(p, timeoutMsg)
 			}
 			e.notifyDroppedQueuedMessagesWithText(state, e.i18n.T(MsgQueuedMessageTimedOut))
 			e.cleanupInteractiveState(sessionKey, state)
@@ -8153,7 +8243,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		richCardSupporter, hasRichCard := p.(RichCardSupporter)
 		// Card 2.0 rich-card path is opt-in via [display] mode = "rich".
 		// Default "legacy" keeps upstream behavior for all platforms.
-		if e.display.CardMode != "rich" {
+		if e.display.CardMode != "rich" || e.display.FinalOnly {
 			hasRichCard = false
 		}
 		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
@@ -8171,6 +8261,24 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return richCardSupporter.BuildRichCard(status, title, renderRichSteps(steps), resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
 		}
 
+		e.progress.observe(session, lockGen, event, time.Now())
+		if !state.backgroundState() {
+			progress.observe(event)
+		}
+		if e.display.FinalOnly {
+			switch event.Type {
+			case EventToolUse:
+				toolCount++
+				continue
+			case EventThinking, EventToolResult, EventModelSwitch, EventCommentary:
+				continue
+			case EventText:
+				if event.TextPhase != TextPhaseCommentary {
+					textParts = append(textParts, event.Content)
+				}
+				continue
+			}
+		}
 		switch event.Type {
 		case EventModelSwitch:
 			if state.backgroundState() {
@@ -8253,7 +8361,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				silentHold = false
 			}
 			if e.display.ThinkingMessages && event.Content != "" {
-				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
 					if !state.backgroundState() {
@@ -8318,7 +8425,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ToolMessages && len(textParts) > segmentStart {
+			if !e.display.FinalOnly && !e.display.ToolMessages && len(textParts) > segmentStart {
 				silentBoundary = len(textParts)
 				if e.display.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
@@ -8735,12 +8842,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Behavior:     "allow",
 					UpdatedInput: event.ToolInputRaw,
 				})
+				e.progress.resume(session, lockGen, time.Now())
+				progress.resume()
 				continue
 			}
 
 			// Flush accumulated text segment before permission prompt
 			previewActive := sp.canPreview()
-			if len(textParts) > segmentStart {
+			if len(textParts) > segmentStart && !e.display.FinalOnly {
 				if !previewActive {
 					segment := strings.Join(textParts[segmentStart:], "")
 					sendSegment(p, replyCtx, segment)
@@ -8858,6 +8967,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 			}
+			e.progress.resume(session, lockGen, time.Now())
+			progress.resume()
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
 			slog.Info("permission resolved", "request_id", event.RequestID)
 			if state.backgroundState() && !state.userStopped() {
@@ -8970,7 +9081,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
+			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages && !e.display.FinalOnly {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && narrationMode && len(textParts) > 0 {
 				// The narration is in the progress card: the answer is what
@@ -9006,6 +9117,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					fullResponse = strings.Join(textParts, "")
 				}
 			}
+			if files != nil {
+				fullResponse = e.deliverTurnFiles(files, state, p, replyCtx, fullResponse, event.ResultStatus)
+				files = nil
+			}
 			if fullResponse == "" {
 				state.mu.Lock()
 				cancelled := state.turnCancelled
@@ -9030,6 +9145,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			selfPct := parseSelfReportedCtx(fullResponse)
 			cleanResponse := ctxSelfReportRe.ReplaceAllString(fullResponse, "")
 			cleanResponse = strings.TrimRight(cleanResponse, "\n ")
+			e.progress.result(session, lockGen, cleanResponse, time.Now())
 			baseResponse := cleanResponse
 
 			contextEstimate := estimateTokensWithPendingAssistant(session.GetHistory(0), baseResponse)
@@ -9230,6 +9346,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Unlock()
 
 			if state.backgroundState() {
+				progress.finish(e.i18n.T(MsgProgressEnded), "")
 				// Background lane: deliver exactly one labeled result (question
 				// + answer) and skip streaming cards, rich cards, previews,
 				// footers and TTS. Queue draining continues below.
@@ -9258,7 +9375,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				replyStart := time.Now()
 
 				// --- StreamingCard path ---
-				if streamCard != nil && !streamCard.Failed() {
+				delivered := false
+				if progress != nil {
+					if isSilent || suppressDuplicate {
+						progress.finish(progress.tr.T(MsgProgressEnded), "")
+					} else {
+						body := workspaceRenderer(appendReplyFooter(fullResponse, statusFooter))
+						status := progress.tr.Tf(MsgProgressDone, turnDuration.Truncate(time.Second))
+						if event.ResultStatus == ResultStatusError {
+							status = progress.tr.T(MsgProgressFailed)
+						}
+						delivered = progress.finish(status, body)
+					}
+				}
+				if delivered {
+					sp.discard()
+				} else if streamCard != nil && !streamCard.Failed() {
 					sp.finish("", "") // cleanup preview (should be no-op if card was active)
 					// Silent reply: never render the NO_REPLY marker into the card.
 					// cardAnswerText holds only the text streamed BEFORE the marker
@@ -9540,25 +9672,18 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Check for queued messages — if present, continue the event loop
 			// for the next turn instead of returning.
 			state.mu.Lock()
-			droppedStale := 0
-			for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && state.pendingMessages[0].committedInboundReceipt == nil && !state.pendingMessages[0].alreadySent && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
-				stale := state.pendingMessages[0]
-				e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
-				state.pendingMessages = state.pendingMessages[1:]
-				droppedStale++
-			}
-			if droppedStale > 0 {
-				slog.Info("dropped stale queued user messages after completed turn",
-					"session", sessionKey,
-					"dropped", droppedStale,
-				)
-			}
 			if len(state.pendingMessages) > 0 && !agentSession.Alive() {
 				state.mu.Unlock()
-				// Let the outer drain classify and restart unsent work.
 				return
 			}
-			queued, synthetic, hasNext := nextInteractiveTurnLocked(state)
+			var queued queuedMessage
+			var synthetic, hasNext bool
+			if !state.stopped {
+				queued, hasNext = e.popReadyQueuedMessageLocked(state)
+				if !hasNext && len(state.pendingMessages) == 0 {
+					queued, synthetic, hasNext = nextInteractiveTurnLocked(state)
+				}
+			}
 			if hasNext {
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
@@ -9583,6 +9708,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					sessions.beginLaneTurn(contLaneKey, queued.content, -1)
 				}
 				taskSessionKey = queued.msgSessionKey
+				e.usage.beginQueued(queued, session, lockGen, time.Now())
+				e.progress.beginQueued(queued, session, lockGen, time.Now())
 				e.taskStatuses.Transition(taskSessionKey, queued.messageID, TaskRunning)
 
 				if !e.waitBusyInputAccepted(state, queued) {
@@ -9633,6 +9760,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.steerAdmissionClosed = true
 				state.steerHandoff = true
 				state.mu.Unlock()
+				var sender turnSender = as
+				if !synthetic && !queued.alreadySent {
+					sender, files = e.fileTurn(queued.platform, as)
+				}
 				nextSend := make(chan error, 1)
 				if queued.alreadySent {
 					nextSend <- nil
@@ -9645,7 +9776,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						} else {
 							session.RecordAgentPrompt(queuedPrompt, len(queued.images) > 0 || len(queued.files) > 0)
 						}
-						err := e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
+						err := e.sendInteractiveAgent(sender, queuedPrompt, queued.messageID, queued.images, queued.files,
 							queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
 						if err != nil {
 							session.ClearAgentPrompt()
@@ -9681,6 +9812,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// it for the reply quote. Without this reassignment, msg2's
 				// reply would quote msg1's bubble.
 				replyCtx = queued.replyCtx
+				progress = nil
+				if !synthetic && !state.backgroundState() {
+					progress = e.startTurnProgress(queued.platform, replyCtx, turnStart)
+				}
+				state.bindProgress(progress)
 				// Rich-mode per-turn state must reset too — otherwise EventText for
 				// the queued message would StreamRichCardText against the previous
 				// turn's cardID, overwriting that card's body with the new turn's
@@ -9707,7 +9843,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				cardAnswerText.Reset()
 
 				// Try to create a new streaming card for the queued turn
-				if scp, ok := queued.platform.(StreamingCardPlatform); ok && !state.backgroundState() {
+				if scp, ok := queued.platform.(StreamingCardPlatform); ok && !e.display.FinalOnly && !state.backgroundState() {
 					if sc, err := scp.CreateStreamingCard(e.ctx, queued.replyCtx); err != nil {
 						slog.Warn("streaming card creation failed for queued turn", "error", err)
 					} else {
@@ -9716,7 +9852,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				// Send instant reply for queued turn if no streaming card is active.
-				if !synthetic && e.instantReply.Enabled && streamCard == nil && !state.backgroundState() {
+				if !synthetic && e.instantReply.Enabled && !e.display.FinalOnly && streamCard == nil && !state.backgroundState() {
 					replyContent := e.instantReply.Content
 					if replyContent == "" {
 						replyContent = e.i18n.T(MsgStarting)
@@ -9831,7 +9967,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				})
 				if state.backgroundState() {
 					e.finishBackgroundError(state, sessions, session, userMsg)
-				} else if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
+				} else if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(sendTerminal(p, userMsg))); err != nil {
 					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
 				}
 			}
@@ -9853,7 +9989,18 @@ channelClosed:
 	state.eventsNeedResync = true
 	state.mu.Unlock()
 	e.cleanupInteractiveStateForRestart(sessionKey, state)
-
+	if e.display.FinalOnly {
+		sp.discard()
+		if state.backgroundState() {
+			e.deliverBackgroundCompletion(state, sessions, session, "", false, LaneStatusInterrupted, "")
+		} else if !state.userStopped() && e.ctx.Err() == nil {
+			state.mu.Lock()
+			p := state.platform
+			state.mu.Unlock()
+			sendTerminal(p, e.i18n.T(MsgExecutionStopped))
+		}
+		return
+	}
 	if len(textParts) > 0 {
 		state.mu.Lock()
 		p := state.platform
@@ -10064,7 +10211,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			e.cleanupInteractiveState(sessionKey, state)
 			continue
 		}
-		if len(state.pendingMessages) == 0 {
+		if !hasReadyQueuedMessageLocked(state) {
 			// Start the background reader while this turn still owns the
 			// session lock. Recheck the queue afterward: a concurrent message
 			// may have arrived while the reader was starting.
@@ -10073,7 +10220,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 				onIdle[0]()
 			}
 			state.mu.Lock()
-			if len(state.pendingMessages) > 0 {
+			if hasReadyQueuedMessageLocked(state) {
 				state.mu.Unlock()
 				e.cancelAgentSessionIdleClose(state)
 				e.stopUnsolicitedReader(state)
@@ -10083,26 +10230,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			state.mu.Unlock()
 			return true
 		}
-		droppedStale := 0
-		for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && state.pendingMessages[0].committedInboundReceipt == nil && !state.pendingMessages[0].alreadySent && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
-			stale := state.pendingMessages[0]
-			e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
-			state.pendingMessages = state.pendingMessages[1:]
-			droppedStale++
-		}
-		if droppedStale > 0 {
-			slog.Info("dropped stale queued user messages while draining",
-				"session", sessionKey,
-				"dropped", droppedStale,
-			)
-		}
-		if len(state.pendingMessages) == 0 {
-			// Re-check from the top so a deferred restart is not skipped.
+		queued, ready := e.popReadyQueuedMessageLocked(state)
+		if !ready {
 			state.mu.Unlock()
 			continue
 		}
-		queued := state.pendingMessages[0]
-		state.pendingMessages = state.pendingMessages[1:]
 		state.queuedDispatch = &queued
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
@@ -10157,6 +10289,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.steerHandoff = true
 		state.mu.Unlock()
 
+		var sender turnSender = as
+		var files GeneratedFileTurn
+		if !queued.alreadySent {
+			sender, files = e.fileTurn(queued.platform, as)
+		}
 		sendDone := make(chan error, 1)
 		// Commit the dequeue and launch Send while restart cleanup cannot
 		// migrate the queue. If ownership changed, the reserved item is
@@ -10166,10 +10303,15 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		if current := e.interactiveStates[sessionKey]; (current != nil && current != state) || state.stopped || !session.ownsBusyLock(lockGen) {
 			state.mu.Unlock()
 			e.interactiveMu.Unlock()
+			if files != nil {
+				files.Close()
+			}
 			e.returnQueuedDispatch(state, sessionKey)
 			return false
 		}
 		state.queuedDispatch = nil
+		e.usage.beginQueued(queued, session, lockGen, time.Now())
+		e.progress.beginQueued(queued, session, lockGen, time.Now())
 		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
 		if queued.alreadySent {
 			sendDone <- nil
@@ -10177,7 +10319,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 			go func() {
 				session.RecordAgentPrompt(prompt, len(queued.images) > 0 || len(queued.files) > 0)
-				err := e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
+				err := e.sendInteractiveAgent(sender, prompt, queued.messageID, queued.images, queued.files,
 					queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
 				if err != nil {
 					session.ClearAgentPrompt()
@@ -10204,7 +10346,12 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		if drainLaneKey != "" {
 			sessions.beginLaneTurn(drainLaneKey, queued.content, -1)
 		}
-		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, time.Now(), stopTyping, sendDone, queued.replyCtx, lockGen)
+		started := time.Now()
+		var progress *turnProgress
+		if !state.backgroundState() {
+			progress = e.startTurnProgress(queued.platform, queued.replyCtx, started)
+		}
+		e.runInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, started, stopTyping, sendDone, queued.replyCtx, lockGen, progress, files)
 		e.interactiveMu.Lock()
 		replacement := e.interactiveStates[sessionKey]
 		e.interactiveMu.Unlock()
@@ -13584,6 +13731,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			agentSIDStr,
 			userIDStr,
 		)
+		statusText += e.taskStatusText(e.messageLaneKey(msg), s)
 		if runtimeLine := e.turnRuntimeStatus(msg.SessionKey, s); runtimeLine != "" {
 			statusText += "\n" + runtimeLine
 		}
@@ -14067,6 +14215,7 @@ func (e *Engine) renderStatusCardForActor(sessionKey, displayUserID, actorID str
 		agentSIDStr,
 		userIDStr,
 	)
+	statusText += e.taskStatusText(sessionKey, s)
 	title, body := splitCardTitleBody(statusText)
 	if runtimeLine := e.turnRuntimeStatus(sessionKey, s); runtimeLine != "" {
 		body += "\n\n" + runtimeLine
@@ -15810,15 +15959,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return
@@ -16092,6 +16241,7 @@ normalCleanup:
 	// duplicate CLI process.
 	if current, ok := e.interactiveStates[sessionKey]; ok && current == state {
 		delete(e.interactiveStates, sessionKey)
+		e.usage.observeState(sessionKey, nil)
 	}
 	e.interactiveMu.Unlock()
 
@@ -17265,7 +17415,7 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 	if message == "" && len(images) == 0 && len(files) == 0 {
 		return fmt.Errorf("message or attachment is required")
 	}
-	if (len(images) > 0 || len(files) > 0) && !e.attachmentSendEnabled {
+	if (len(images) > 0 || len(files) > 0) && e.attachmentSendDisabled.Load() {
 		return ErrAttachmentSendDisabled
 	}
 
@@ -17338,7 +17488,7 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 	if message == "" && len(images) == 0 && len(files) == 0 {
 		return fmt.Errorf("message or attachment is required")
 	}
-	if (len(images) > 0 || len(files) > 0) && !e.attachmentSendEnabled {
+	if (len(images) > 0 || len(files) > 0) && e.attachmentSendDisabled.Load() {
 		return ErrAttachmentSendDisabled
 	}
 
@@ -17606,7 +17756,7 @@ func (e *Engine) SendAudiosToSession(sessionKey string, audios []FileAttachment)
 	if err != nil {
 		return err
 	}
-	if !e.attachmentSendEnabled {
+	if e.attachmentSendDisabled.Load() {
 		return ErrAttachmentSendDisabled
 	}
 
@@ -17650,7 +17800,7 @@ func (e *Engine) SendVideosToSession(sessionKey string, videos []FileAttachment)
 	if err != nil {
 		return err
 	}
-	if !e.attachmentSendEnabled {
+	if e.attachmentSendDisabled.Load() {
 		return ErrAttachmentSendDisabled
 	}
 

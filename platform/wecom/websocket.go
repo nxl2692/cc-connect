@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,9 +52,19 @@ type WSPlatform struct {
 	stopErr         error
 
 	// This lock only guards admission/lifecycle state, never quota or network I/O.
-	unauthorizedMu      sync.Mutex
-	unauthorizedCancel  context.CancelFunc // non-nil until the single task exits
-	unauthorizedStopped bool
+	unauthorizedMu        sync.Mutex
+	unauthorizedCancel    context.CancelFunc // non-nil until the single task exits
+	unauthorizedStopped   bool
+	inboundMu             sync.Mutex
+	inboundQueues         map[string]*wsInboundQueue
+	inboundStopped        bool
+	attachmentMergeWindow time.Duration
+	memberDirectory       *wsMemberDirectory
+	queueCards            wsQueueCards
+	groupNativeReply      bool
+	liveProgress          bool
+	autoSendFiles         bool
+	progressBudget        wsProgressBudget
 }
 
 const (
@@ -66,10 +77,18 @@ var errWSAckTimeout = errors.New("wecom-ws: ack timeout")
 
 // wsReplyContext holds the context needed to reply to a specific message.
 type wsReplyContext struct {
-	reqID    string // req_id from headers of aibot_msg_callback
-	chatID   string // chatid for aibot_send_msg
-	chatType string // chattype: "single" or "group"
-	userID   string // from.userid
+	reqID    string        // req_id from headers of aibot_msg_callback
+	chatID   string        // chatid for aibot_send_msg
+	chatType string        // chattype: "single" or "group"
+	userID   string        // from.userid
+	state    *wsReplyState // shared by copies of this callback's reply context
+}
+
+type wsReplyState struct {
+	fileMu      sync.Mutex
+	fileResults map[[32]byte]error
+	mu          sync.Mutex
+	unusable    bool // a failed ACK wait makes later ACKs for this req_id ambiguous
 }
 
 // --- WebSocket protocol frame types (matching official SDK) ---
@@ -90,8 +109,9 @@ type wsFrameHeaders struct {
 }
 
 type wsAckResult struct {
-	frame wsFrame
-	err   error
+	uncertain bool // write attempted but no definitive ACK
+	frame     wsFrame
+	err       error
 }
 
 // wsMsgCallbackBody is the body of an aibot_msg_callback frame.
@@ -148,26 +168,46 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 	if wsURL == "" {
 		wsURL = wsEndpoint
 	}
+	mergeWindow := 3000
+	if raw, ok := opts["attachment_merge_window_ms"]; ok {
+		var err error
+		mergeWindow, err = strconv.Atoi(fmt.Sprint(raw))
+		if err != nil || mergeWindow < 0 || mergeWindow > 30000 {
+			return nil, fmt.Errorf("wecom-ws: attachment_merge_window_ms must be between 0 and 30000")
+		}
+	}
+	directory, err := newWSMemberDirectory(opts, botID)
+	if err != nil {
+		return nil, err
+	}
 
 	quota, err := newOutboundQuota(opts, quotaAccountKey{mode: "websocket", endpoint: quotaEndpoint(wsURL), appID: botID})
 	if err != nil {
 		return nil, err
 	}
 
+	groupNativeReply, _ := opts["group_native_reply"].(bool)
+	liveProgress, _ := opts["live_progress"].(bool)
+	autoSendFiles, _ := opts["auto_send_files"].(bool)
 	requireQuotedAnswers, _ := opts["require_quoted_answers"].(bool)
 	welcomeEnabled, hasWelcomeSetting := opts["welcome_enabled"].(bool)
 	welcomeMessage, _ := opts["welcome_message"].(string)
 	return &WSPlatform{
 		requireQuotedAnswers: requireQuotedAnswers,
 
-		welcomeDisabled: hasWelcomeSetting && !welcomeEnabled,
-		welcomeMessage:  welcomeMessage,
-		botID:           botID,
-		secret:          secret,
-		allowFrom:       allowFrom,
-		strictInbound:   strictInbound,
-		wsURL:           wsURL,
-		quota:           quota,
+		welcomeDisabled:       hasWelcomeSetting && !welcomeEnabled,
+		welcomeMessage:        welcomeMessage,
+		botID:                 botID,
+		secret:                secret,
+		allowFrom:             allowFrom,
+		strictInbound:         strictInbound,
+		wsURL:                 wsURL,
+		quota:                 quota,
+		groupNativeReply:      groupNativeReply,
+		liveProgress:          liveProgress,
+		autoSendFiles:         autoSendFiles,
+		attachmentMergeWindow: time.Duration(mergeWindow) * time.Millisecond,
+		memberDirectory:       directory,
 	}, nil
 }
 
@@ -187,9 +227,17 @@ func (p *WSPlatform) RequiresQuotedQuestionReply(replyCtx any) bool {
 func (p *WSPlatform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
 func (p *WSPlatform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
 
+func (p *WSPlatform) SupportsQuotedMessageChoices(replyCtx any) bool {
+	_, ok := replyCtx.(wsReplyContext)
+	return ok
+}
+
 func (p *WSPlatform) Start(handler core.MessageHandler) error {
 	p.handler = handler
 	p.ctx, p.cancel = context.WithCancel(context.Background())
+	p.inboundMu.Lock()
+	p.inboundStopped = false
+	p.inboundMu.Unlock()
 
 	go p.connectLoop()
 	return nil
@@ -258,7 +306,7 @@ func (p *WSPlatform) runConnection() error {
 		p.pendingAcks.Range(func(key, value any) bool {
 			if ch, ok := value.(chan wsAckResult); ok {
 				select {
-				case ch <- wsAckResult{err: fmt.Errorf("wecom-ws: connection closed")}:
+				case ch <- wsAckResult{uncertain: true, err: fmt.Errorf("wecom-ws: connection closed")}:
 				default:
 				}
 			}
@@ -419,7 +467,7 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 	}
 
 	if body.CreateTime > 0 {
-		if core.IsOldMessage(time.Unix(body.CreateTime, 0)) {
+		if core.IsOldMessage(wsMessageTime(body.CreateTime)) {
 			slog.Debug("wecom-ws: ignoring old message", "create_time", body.CreateTime)
 			return
 		}
@@ -441,6 +489,9 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		p.replyUnauthorized(rctx)
 		return
 	}
+	// Authorized replies run in the handler goroutine. Unauthorized replies
+	// above run on the reader goroutine and must not wait for an ACK there.
+	rctx.state = &wsReplyState{}
 
 	sessionKey := fmt.Sprintf("wecom:%s:%s", chatID, body.From.UserID)
 	var admission *core.InboundAdmission
@@ -450,7 +501,7 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 			return
 		}
 		var err error
-		admission, err = admitWeComInbound(p, p.strictEngine, chatID, sessionKey, body.From.UserID, body.MsgID, body.CreateTime)
+		admission, err = admitWeComInbound(p, p.strictEngine, chatID, sessionKey, body.From.UserID, body.MsgID, wsMessageTime(body.CreateTime).Unix())
 		if err != nil {
 			return
 		}
@@ -461,70 +512,36 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		}()
 	}
 
-	// WS mode does not provide display names; the protocol only carries userID.
-	// Name resolution would require a separate HTTP API call with corpSecret,
-	// which is unavailable in WebSocket-only mode.
 	chatName := ""
 	if body.ChatType == "group" {
 		chatName = body.ChatID
 	}
 
 	current, quoted := wsCollectInboundParts(&body)
-	quotedContent := formatWSQuotedContent(quoted)
-
-	switch body.MsgType {
-	case "voice":
-		vt := stripWeComAtMentions(wsVoiceText(body.Voice), p.botID, body.AibotID)
-		if vt != "" {
-			current.content = append([]string{vt}, current.content...)
+	fromVoice := body.MsgType == "voice"
+	if fromVoice {
+		if text := stripWeComAtMentions(wsVoiceText(body.Voice), p.botID, body.AibotID); text != "" {
+			current.content = append([]string{text}, current.content...)
 		}
-		if len(current.content) == 0 && quotedContent == "" && !current.hasMedia() && !quoted.hasMedia() {
-			slog.Debug("wecom-ws: voice message with empty transcription, ignoring")
-			return
-		}
-		if current.hasMedia() || quoted.hasMedia() {
-			slog.Info("wecom-ws: voice + media", "user", body.From.UserID, "images", len(current.images)+len(quoted.images), "files", len(current.files)+len(quoted.files))
-			transferred = true
-			go p.deliverWSMediaInboundWithAdmission(&body, sessionKey, chatName, rctx, current, quoted, true, admission)
-			return
-		}
-		content := stripWeComAtMentions(strings.Join(current.content, "\n"), p.botID, body.AibotID)
-		slog.Debug("wecom-ws: voice received (transcribed)", "user", body.From.UserID, "len", len(content))
-		transferred = true
-		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
-			SessionKey: sessionKey, Platform: "wecom",
-			MessageID:     body.MsgID,
-			QuotedContent: strings.Join(quoted.content, "\n"),
-			UserID:        body.From.UserID, UserName: body.From.UserID,
-			ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
-			Content: content, ExtraContent: quotedContent, ReplyCtx: rctx, FromVoice: true,
-		}, admission, body.CreateTime, chatID)
+	}
+	content := stripWeComAtMentions(strings.Join(current.content, "\n"), p.botID, body.AibotID)
+	if content == "" && len(quoted.content) == 0 && !current.hasMedia() && !quoted.hasMedia() {
 		return
 	}
-
-	if !current.hasMedia() && !quoted.hasMedia() {
-		if len(current.content) == 0 && quotedContent == "" {
-			slog.Warn("wecom-ws: no text or media in message", "msg_type", body.MsgType, "msg_id", body.MsgID)
-			return
-		}
-		content := stripWeComAtMentions(strings.Join(current.content, "\n"), p.botID, body.AibotID)
-		slog.Debug("wecom-ws: text received", "user", body.From.UserID, "len", len(content))
-		transferred = true
-		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
-			SessionKey: sessionKey, Platform: "wecom",
-			MessageID:     body.MsgID,
-			QuotedContent: strings.Join(quoted.content, "\n"),
-			UserID:        body.From.UserID, UserName: body.From.UserID,
-			ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
-			Content: content, ExtraContent: quotedContent, ReplyCtx: rctx,
-		}, admission, body.CreateTime, chatID)
-		return
-	}
-
-	slog.Info("wecom-ws: media message", "msg_type", body.MsgType, "user", body.From.UserID,
-		"images", len(current.images)+len(quoted.images), "files", len(current.files)+len(quoted.files), "text_parts", len(current.content))
+	mediaOnly := current.hasMedia() && content == "" && len(quoted.content) == 0 && !quoted.hasMedia()
+	canMerge := body.Quote == nil && !strings.HasPrefix(content, "/") && !strings.HasPrefix(content, "!")
 	transferred = true
-	go p.deliverWSMediaInboundWithAdmission(&body, sessionKey, chatName, rctx, current, quoted, false, admission)
+	p.enqueueInbound(sessionKey, mediaOnly, canMerge, admission, wsMessageTime(body.CreateTime).Unix(), func() (*core.Message, bool) {
+		if current.hasMedia() || quoted.hasMedia() {
+			return p.prepareWSMediaInbound(&body, sessionKey, chatName, rctx, current, quoted, fromVoice)
+		}
+		return &core.Message{
+			SessionKey: sessionKey, Platform: p.Name(), MessageID: body.MsgID,
+			UserID: body.From.UserID, UserName: body.From.UserID, ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
+			Content: content, ExtraContent: formatWSInboundContext(&body, quoted),
+			QuotedContent: strings.Join(quoted.content, "\n"), ReplyCtx: rctx, FromVoice: fromVoice,
+		}, false
+	})
 }
 
 // Reply sends a response message via aibot_respond_msg using the stream format.
@@ -581,6 +598,11 @@ func (p *WSPlatform) replyUnauthorized(rc wsReplyContext) {
 // replyStream leaves error logging to the caller, so expected cancellation of a
 // best-effort denial does not also emit the normal Reply error log.
 func (p *WSPlatform) replyStream(ctx context.Context, rc wsReplyContext, content string) error {
+	// Formatting may add spaces. Apply the byte limit to the actual payload.
+	content = repairBoldFlanking(content)
+	if len(content) > wsStreamMaxBytes {
+		return p.sendMarkdown(ctx, rc, content)
+	}
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
 	chatID := rc.chatID
@@ -588,25 +610,23 @@ func (p *WSPlatform) replyStream(ctx context.Context, rc wsReplyContext, content
 		chatID = rc.userID
 	}
 
-	streamID := p.generateReqID("stream")
-	frame := map[string]any{
-		"cmd":     "aibot_respond_msg",
-		"headers": map[string]string{"req_id": rc.reqID},
-		"body": map[string]any{
-			"msgtype": "stream",
-			"stream": map[string]any{
-				"id":      streamID,
-				"finish":  true,
-				"content": repairBoldFlanking(content),
-			},
-		},
+	frame := wsStreamFrame(rc.reqID, p.generateReqID("stream"), content, true)
+	if rc.state == nil {
+		return p.writeWithQuota(ctx, frame, quotaTarget{recipient: chatID})
 	}
-	return p.writeWithQuota(ctx, frame, quotaTarget{recipient: chatID})
+	rc.state.mu.Lock()
+	if rc.state.unusable {
+		rc.state.mu.Unlock()
+		return p.sendMarkdown(ctx, rc, content)
+	}
+	defer rc.state.mu.Unlock()
+	if rc.chatType != "group" && !p.liveProgress {
+		return p.writeWithQuota(ctx, frame, quotaTarget{recipient: chatID})
+	}
+	return p.writeAndWaitCallbackAck(ctx, frame, rc)
 }
 
-// Send sends a proactive message via aibot_send_msg (markdown format).
-// Used for follow-up messages and cron-triggered messages where no req_id is available.
-// Markdown is natively supported.
+// Send optionally ties group follow-ups to the original callback.
 func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 	rc, ok := rctx.(wsReplyContext)
 	if !ok {
@@ -615,28 +635,59 @@ func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 	if content == "" {
 		return nil
 	}
+	return p.sendMarkdown(ctx, rc, repairBoldFlanking(content))
+}
+
+func (p *WSPlatform) sendMarkdown(ctx context.Context, rc wsReplyContext, content string) error {
 	if rc.chatID == "" {
 		return fmt.Errorf("wecom-ws: chatID is empty, cannot send proactive message")
 	}
 
+	// A callback req_id is also the ACK correlation key. Two concurrent sends
+	// for the same callback must not replace each other's pending ACK channel.
+	callbackReply := p.groupNativeReply && rc.chatType == "group" && rc.reqID != "" && rc.state != nil
+	boundReply := callbackReply
+	if callbackReply {
+		rc.state.mu.Lock()
+		defer rc.state.mu.Unlock()
+		boundReply = !rc.state.unusable
+	}
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
-	chunks := splitProactiveMarkdown(repairBoldFlanking(content), 2000)
+	chunks := splitProactiveMarkdown(content, 2000)
 	for i, chunk := range chunks {
 		reqID := p.generateReqID("aibot_send_msg")
-		frame := map[string]any{
-			"cmd":     "aibot_send_msg",
-			"headers": map[string]string{"req_id": reqID},
-			"body": map[string]any{
-				"chatid":  rc.chatID,
-				"msgtype": "markdown",
-				"markdown": map[string]string{
-					"content": chunk,
-				},
-			},
+		cmd := "aibot_send_msg"
+		if boundReply {
+			reqID = rc.reqID
+			cmd = "aibot_respond_msg"
 		}
-		if err := p.writeAndWaitAck(ctx, frame, reqID, quotaTarget{recipient: rc.chatID}); err != nil {
+		body := map[string]any{
+			"msgtype":  "markdown",
+			"markdown": map[string]string{"content": chunk},
+		}
+		if !boundReply {
+			body["chatid"] = rc.chatID
+		}
+		frame := map[string]any{
+			"cmd":     cmd,
+			"headers": map[string]string{"req_id": reqID},
+			"body":    body,
+		}
+		var err error
+		if boundReply {
+			err = p.writeAndWaitCallbackAck(ctx, frame, rc)
+		} else if callbackReply {
+			// A fallback has its own ACK key; never treat its timeout as success.
+			err = p.writeFallback(ctx, frame, reqID, rc.chatID)
+		} else {
+			err = p.writeAndWaitAck(ctx, frame, reqID, quotaTarget{recipient: rc.chatID})
+		}
+		if err != nil {
 			slog.Error("wecom-ws: send failed", "user", rc.userID, "chunk", i, "error", err)
+			if callbackReply && i > 0 {
+				return fmt.Errorf("wecom-ws: %d chunks delivered before failure: %w: %w", i, core.ErrMaybeDelivered, err)
+			}
 			return err
 		}
 	}
@@ -652,15 +703,18 @@ func (p *WSPlatform) SendCard(ctx context.Context, rctx any, card *core.Card) er
 	if !ok {
 		return fmt.Errorf("wecom-ws: send card: invalid reply context type %T", rctx)
 	}
-	if rc.chatID == "" {
-		return fmt.Errorf("wecom-ws: chatID is empty, cannot send proactive card")
-	}
-
 	cardPayload, err := buildWeComTemplateCard(card)
 	if err != nil {
 		return fmt.Errorf("wecom-ws: build template card: %w", err)
 	}
 
+	return p.sendTemplateCard(ctx, rc, cardPayload, false)
+}
+
+func (p *WSPlatform) sendTemplateCard(ctx context.Context, rc wsReplyContext, cardPayload map[string]any, fallback bool) error {
+	if rc.chatID == "" {
+		return fmt.Errorf("wecom-ws: chatID is empty, cannot send proactive card")
+	}
 	reqID := p.generateReqID("aibot_send_msg")
 	frame := map[string]any{
 		"cmd":     "aibot_send_msg",
@@ -670,6 +724,9 @@ func (p *WSPlatform) SendCard(ctx context.Context, rctx any, card *core.Card) er
 			"msgtype":       "template_card",
 			"template_card": cardPayload,
 		},
+	}
+	if fallback {
+		return p.writeFallback(ctx, frame, reqID, rc.chatID)
 	}
 	if err := p.writeAndWaitAck(ctx, frame, reqID, quotaTarget{recipient: rc.chatID}); err != nil {
 		slog.Error("wecom-ws: send card failed", "user", rc.userID, "error", err)
@@ -694,6 +751,10 @@ func (p *WSPlatform) ReplyCard(ctx context.Context, rctx any, card *core.Card) e
 		return fmt.Errorf("wecom-ws: build template card: %w", err)
 	}
 
+	return p.replyTemplateCard(ctx, rc, cardPayload)
+}
+
+func (p *WSPlatform) replyTemplateCard(ctx context.Context, rc wsReplyContext, cardPayload map[string]any) error {
 	frame := map[string]any{
 		"cmd":     "aibot_respond_msg",
 		"headers": map[string]string{"req_id": rc.reqID},
@@ -702,12 +763,17 @@ func (p *WSPlatform) ReplyCard(ctx context.Context, rctx any, card *core.Card) e
 			"template_card": cardPayload,
 		},
 	}
-	if err := p.writeWithQuota(ctx, frame, quotaTarget{recipient: rc.chatID}); err != nil {
-		slog.Error("wecom-ws: reply card failed", "user", rc.userID, "error", err)
-		return err
+	if rc.state == nil {
+		return p.writeWithQuota(ctx, frame, quotaTarget{recipient: rc.chatID})
 	}
-	slog.Debug("wecom-ws: card reply sent", "user", rc.userID)
-	return nil
+	rc.state.mu.Lock()
+	if rc.state.unusable {
+		rc.state.mu.Unlock()
+		// Keep the task ID and action keys assigned by ReplyQueueChoice.
+		return p.sendTemplateCard(ctx, rc, cardPayload, true)
+	}
+	defer rc.state.mu.Unlock()
+	return p.writeAndWaitCallbackAck(ctx, frame, rc)
 }
 
 func (p *WSPlatform) handleEventCallback(frame wsFrame) {
@@ -723,8 +789,8 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		MsgType string `json:"msgtype"`
 		Event   struct {
 			EventType string `json:"eventtype"`
-			EventKey  string `json:"event_key"`
-			TaskID    string `json:"task_id"`
+			wsCardEvent
+			TemplateCard *wsCardEvent `json:"template_card_event"`
 		} `json:"event"`
 	}
 
@@ -753,9 +819,25 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		return
 	}
 	if body.Event.EventType == "template_card_event" {
-		slog.Info("wecom-ws: template_card_event received", "user", body.From.UserID, "event_key", body.Event.EventKey, "task_id", body.Event.TaskID)
-		if !core.AllowList(p.allowFrom, body.From.UserID) {
+		if body.From.UserID == "" || !core.AllowList(p.allowFrom, body.From.UserID) {
 			slog.Warn("wecom-ws: event rejected by allow_from", "user", body.From.UserID)
+			return
+		}
+		event := body.Event.wsCardEvent
+		if nested := body.Event.TemplateCard; nested != nil {
+			if (event.EventKey != "" && nested.EventKey != "" && event.EventKey != nested.EventKey) ||
+				(event.TaskID != "" && nested.TaskID != "" && event.TaskID != nested.TaskID) {
+				return
+			}
+			if nested.EventKey != "" {
+				event.EventKey = nested.EventKey
+			}
+			if nested.TaskID != "" {
+				event.TaskID = nested.TaskID
+			}
+		}
+		if strings.HasPrefix(event.EventKey, queueKeyPrefix) || strings.HasPrefix(event.TaskID, queueTaskPrefix) {
+			p.handleQueueCard(event, body.From.UserID, body.ChatID, body.MsgID, frame.Headers.ReqID, wsMessageTime(body.CreateTime).Unix())
 			return
 		}
 		chatID := body.ChatID
@@ -769,7 +851,7 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 				return
 			}
 			var err error
-			admission, err = admitWeComInbound(p, p.strictEngine, chatID, sessionKey, body.From.UserID, body.MsgID, body.CreateTime)
+			admission, err = admitWeComInbound(p, p.strictEngine, chatID, sessionKey, body.From.UserID, body.MsgID, wsMessageTime(body.CreateTime).Unix())
 			if err != nil {
 				return
 			}
@@ -777,7 +859,7 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		chatName := chatID
 		rctx := wsReplyContext{reqID: frame.Headers.ReqID, userID: body.From.UserID, chatID: chatID}
 
-		responseText, isPerm := parseWeComCardAction(body.Event.EventKey)
+		responseText, isPerm := parseWeComCardAction(event.EventKey)
 		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey:           sessionKey,
 			Platform:             "wecom",
@@ -822,6 +904,7 @@ func (p *WSPlatform) Stop() error {
 		if p.cancel != nil {
 			p.cancel()
 		}
+		p.stopInboundQueues()
 		p.mu.Lock()
 		conn := p.conn
 		p.mu.Unlock()
@@ -885,6 +968,35 @@ func (p *WSPlatform) writeAndWaitAckWithTimeout(ctx context.Context, frame map[s
 	return result.err
 }
 
+// The caller holds rc.state.mu. Keep an uncertain callback ACK key retired:
+// a late ACK must never complete a later send registered with the same req_id.
+func (p *WSPlatform) writeAndWaitCallbackAck(ctx context.Context, frame map[string]any, rc wsReplyContext) error {
+	result, err := p.writeAndWaitResult(ctx, frame, rc.reqID, wsAckTimeout, quotaTarget{recipient: rc.chatID})
+	if err != nil {
+		if rc.state != nil {
+			rc.state.unusable = true
+		}
+		return fmt.Errorf("wecom-ws: callback reply %s: %w", rc.reqID, deliveryError(result, err))
+	}
+	return result.err
+}
+
+// A fallback uses a fresh request ID and needs a positive ACK. A timeout
+// after writing must not cause the caller to send a duplicate.
+func (p *WSPlatform) writeFallback(ctx context.Context, frame map[string]any, reqID, chatID string) error {
+	return deliveryError(p.writeAndWaitResult(ctx, frame, reqID, wsAckTimeout, quotaTarget{recipient: chatID}))
+}
+
+func deliveryError(result wsAckResult, err error) error {
+	if err == nil {
+		err = result.err
+	}
+	if result.uncertain && err != nil {
+		return fmt.Errorf("%w: %w", core.ErrMaybeDelivered, err)
+	}
+	return err
+}
+
 func (p *WSPlatform) writeAndWaitAckStrict(ctx context.Context, frame map[string]any, reqID string, timeout time.Duration, targets ...quotaTarget) error {
 	result, err := p.writeAndWaitResult(ctx, frame, reqID, timeout, targets...)
 	if errors.Is(err, errWSAckTimeout) {
@@ -928,17 +1040,20 @@ func (p *WSPlatform) writeAndWaitResult(ctx context.Context, frame map[string]an
 	permit.finish(attempted)
 	if err != nil {
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, err
+		return wsAckResult{uncertain: attempted}, err
 	}
 
 	select {
 	case result := <-ch:
+		if result.uncertain {
+			return result, result.err
+		}
 		return result, nil
 	case <-ctx.Done():
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, ctx.Err()
+		return wsAckResult{uncertain: true}, ctx.Err()
 	case <-time.After(timeout):
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, errWSAckTimeout
+		return wsAckResult{uncertain: true}, errWSAckTimeout
 	}
 }

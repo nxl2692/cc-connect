@@ -39,7 +39,7 @@ echo "$*" >> calls
 cat > "$2.stdin"
 `+script, "")
 	p := &resumePlatform{sent: make(chan string, 12)}
-	a := &Agent{cmd: filepath.Join(dir, "codex"), workDir: dir, codexHome: dir, activeIdx: -1, systemPrompt: "project rules", model: "test", reasoningEffort: "high"}
+	a := &Agent{cmd: filepath.Join(dir, "codex"), workDir: dir, codexHome: dir, activeIdx: -1, prompts: newProjectPrompts(dir, "test", "project rules", ""), model: "test", reasoningEffort: "high"}
 	e := core.NewEngine("target", a, []core.Platform{p}, filepath.Join(dir, "sessions.json"), core.LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
 	e.SetDisplayConfig(core.DisplayCfg{Mode: "quiet"})
@@ -128,7 +128,7 @@ func TestExecResumeFallback(t *testing.T) {
 			}
 			oldPrompt := readResumeFile(t, dir, "resume.stdin")
 			freshPrompt := readResumeFile(t, dir, "--skip-git-repo-check.stdin")
-			if !strings.Contains(oldPrompt, "hello") || !strings.Contains(freshPrompt, oldPrompt) || strings.Count(freshPrompt, "project rules") != 1 {
+			if !strings.Contains(oldPrompt, "hello") || strings.Count(oldPrompt, "project rules") != 1 || !strings.Contains(freshPrompt, "hello") || strings.Count(freshPrompt, "project rules") != 1 {
 				t.Fatalf("old = %q fresh = %q", oldPrompt, freshPrompt)
 			}
 		})

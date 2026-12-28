@@ -40,7 +40,7 @@ printf '%s\n' '{"type":"turn.completed"}'
 	t.Setenv("CODEX_STARTS_FILE", startsFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "issue-2470-thread", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "issue-2470-thread", "", nil, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ if [ "$prompt" = first ]; then sleep 30; fi
 	defer func() {
 		codexTurnEOFGrace, codexTurnProcessWaitTimeout = oldGrace, oldWait
 	}()
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-stuck", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-stuck", "", nil, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

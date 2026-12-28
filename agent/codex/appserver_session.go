@@ -196,14 +196,15 @@ type appServerSession struct {
 	modelProvider     string
 	extraEnv          []string
 	codexHome         string
-	promptPreamble    string
+	promptDelivery    threadPrompts
 
 	// requestUserInputTimeout bounds the wait for an AskUserQuestion answer;
 	// <= 0 means defaultRequestUserInputTimeout.
 	requestUserInputTimeout time.Duration
 
-	workspaceDependencies workspaceDependenciesConfig
-	workspaceLookupBusy   atomic.Bool
+	workspaceDependencies   workspaceDependenciesConfig
+	workspaceLookupBusy     atomic.Bool
+	resumedWorkspaceContext string // set during resume, consumed under sendMu on turn/start ACK
 
 	events       chan core.Event
 	eventsMu     sync.RWMutex // publishers share the lock; Close owns channel closure
@@ -241,8 +242,8 @@ type appServerSession struct {
 	stateMu      sync.Mutex
 	pendingMsgs  []string
 	currentTurn  string
-	turnRevision uint64 // terminal notifications can precede the turn/start response
-	preambleSent bool
+	turnRevision uint64     // terminal notifications can precede the turn/start response
+	sendMu       sync.Mutex // serialize prompt selection through the turn/start acknowledgement
 
 	goal         *core.Goal
 	goalRevision uint64
@@ -271,7 +272,7 @@ func (s *appServerSession) userInputTimeout() time.Duration {
 }
 
 // newAppServerSession connects to Codex and verifies the requested permissions before returning a usable session.
-func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []string, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, systemPrompt string, appendPrompt string, permissionProfile string, requestUserInputTimeout time.Duration, workspaceDependencies workspaceDependenciesConfig) (*appServerSession, error) {
+func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []string, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, prompts *projectPrompts, permissionProfile string, requestUserInputTimeout time.Duration, workspaceDependencies workspaceDependenciesConfig) (*appServerSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &appServerSession{
 		cardPreviews:            core.CardPreviewsEnabled(ctx),
@@ -287,7 +288,7 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		modelProvider:           modelProvider,
 		extraEnv:                append([]string(nil), extraEnv...),
 		codexHome:               strings.TrimSpace(codexHome),
-		promptPreamble:          buildCodexPromptPreamble(systemPrompt, appendPrompt),
+		promptDelivery:          threadPrompts{project: prompts},
 		requestUserInputTimeout: requestUserInputTimeout,
 		workspaceDependencies:   workspaceDependencies,
 		events:                  make(chan core.Event, 128),
@@ -295,7 +296,6 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		cancel:                  cancel,
 		pending:                 make(map[int64]chan rpcResponseEnvelope),
 		pendingApprovals:        make(map[string]chan core.PermissionResult),
-		preambleSent:            resumeID != "" && resumeID != core.ContinueSession,
 	}
 	s.alive.Store(true)
 
@@ -478,6 +478,9 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		}
 		s.applyThreadRuntimeState(resp.Cwd, resp.Model, resp.ReasoningEffort)
 		s.threadID.Store(resp.Thread.ID)
+		if s.workspaceDependenciesEnabled() {
+			s.resumedWorkspaceContext = s.loadResumedWorkspaceContext()
+		}
 		slog.Info("codex app-server thread resumed", "thread_id", resp.Thread.ID)
 		return nil
 	}
@@ -608,27 +611,24 @@ func (s *appServerSession) storeContextUsage(usage *core.ContextUsage) {
 }
 
 func (s *appServerSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	return s.sendWithContext(prompt, messageID, images, files, "")
+}
+
+func (s *appServerSession) sendWithContext(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment, fileContext string) error {
 	if !s.alive.Load() {
 		return fmt.Errorf("session is closed")
 	}
 
-	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
-		prompt = core.AppendFileRefs(prompt, filePaths)
-	}
-
-	prompt, imagePaths, err := s.stageImages(prompt, images)
+	prompt, imagePaths, err := s.stageTurnInput(prompt, messageID, images, files)
 	if err != nil {
 		return err
 	}
 
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	s.stateMu.Lock()
 	turnRevision := s.turnRevision
 	activeTurn := s.currentTurn
-	if activeTurn == "" && !s.preambleSent {
-		prompt = prependCodexPromptPreamble(prompt, s.promptPreamble)
-		s.preambleSent = true
-	}
 	s.stateMu.Unlock()
 
 	threadID := s.CurrentSessionID()
@@ -636,12 +636,12 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		return fmt.Errorf("codex app-server thread id is empty")
 	}
 
-	input := codexTurnInput(prompt, imagePaths)
-
 	if activeTurn != "" {
-		return s.steerTurn(threadID, activeTurn, input)
+		return s.steerTurn(threadID, activeTurn, codexTurnInput(prompt, imagePaths))
 	}
-	return s.startTurn(threadID, input, turnRevision)
+	prompt, hash := s.promptDelivery.prepare(threadID, prompt)
+	input := codexTurnInput(prompt, imagePaths)
+	return s.startTurn(threadID, input, turnRevision, hash, fileContext)
 }
 
 // codexTurnInput builds the app-server input array for a prompt and its staged
@@ -662,7 +662,7 @@ func codexTurnInput(prompt string, imagePaths []string) []map[string]any {
 	return input
 }
 
-func (s *appServerSession) startTurn(threadID string, input []map[string]any, turnRevision uint64) error {
+func (s *appServerSession) startTurn(threadID string, input []map[string]any, turnRevision uint64, hash, fileContext string) error {
 	params := map[string]any{
 		"threadId": threadID,
 		"input":    input,
@@ -677,6 +677,19 @@ func (s *appServerSession) startTurn(threadID string, input []map[string]any, tu
 		params["approvalPolicy"] = approval
 	}
 
+	// Codex keeps the supplied context across turns when this field is
+	// omitted. Keep it separate from user input, prompt hashes and steering.
+	if s.resumedWorkspaceContext != "" || fileContext != "" {
+		additional := make(map[string]any)
+		if s.resumedWorkspaceContext != "" {
+			additional["cc-connect-workspace"] = map[string]string{"kind": "application", "value": s.resumedWorkspaceContext}
+		}
+		if fileContext != "" {
+			additional["cc-connect-output"] = map[string]string{"kind": "application", "value": fileContext}
+		}
+		params["additionalContext"] = additional
+	}
+
 	var resp turnStartResponse
 	if err := s.request("turn/start", params, &resp); err != nil {
 		return fmt.Errorf("codex app-server turn/start: %w", err)
@@ -684,6 +697,9 @@ func (s *appServerSession) startTurn(threadID string, input []map[string]any, tu
 	if resp.Turn.ID == "" {
 		return fmt.Errorf("codex app-server turn/start returned empty turn id")
 	}
+
+	s.resumedWorkspaceContext = ""
+	s.promptDelivery.accepted(threadID, hash)
 
 	s.stateMu.Lock()
 	if s.turnRevision != turnRevision {
@@ -700,6 +716,17 @@ func (s *appServerSession) startTurn(threadID string, input []map[string]any, tu
 	s.stateMu.Unlock()
 
 	return nil
+}
+
+func (s *appServerSession) stageTurnInput(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (string, []string, error) {
+	if len(files) > 0 {
+		paths := core.SaveFilesToDisk(s.workDir, messageID, files)
+		if len(paths) != len(files) {
+			return "", nil, fmt.Errorf("codex app-server: saved %d of %d file attachments", len(paths), len(files))
+		}
+		prompt = core.AppendFileRefs(prompt, paths)
+	}
+	return s.stageImages(prompt, images)
 }
 
 func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []map[string]any) error {
@@ -744,14 +771,19 @@ func (s *appServerSession) stageImages(prompt string, images []core.ImageAttachm
 	}
 
 	imagePaths := make([]string, 0, len(images))
-	for i, img := range images {
+	for _, img := range images {
 		ext := codexImageExt(img.MimeType)
-		fname := fmt.Sprintf("img_%d_%d%s", time.Now().UnixMilli(), i, ext)
-		fpath := filepath.Join(imgDir, fname)
-		if err := os.WriteFile(fpath, img.Data, 0o644); err != nil {
+		f, err := os.CreateTemp(imgDir, "img_*"+ext)
+		if err != nil {
+			return "", nil, fmt.Errorf("codex app-server: create image: %w", err)
+		}
+		_, writeErr := f.Write(img.Data)
+		closeErr := f.Close()
+		if err := errors.Join(writeErr, closeErr); err != nil {
+			_ = os.Remove(f.Name())
 			return "", nil, fmt.Errorf("codex app-server: save image: %w", err)
 		}
-		imagePaths = append(imagePaths, fpath)
+		imagePaths = append(imagePaths, f.Name())
 	}
 
 	if strings.TrimSpace(prompt) == "" {
@@ -1474,7 +1506,11 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 				}
 				s.failTurn(fmt.Errorf("%s", errMsg))
 			} else {
-				s.completeTurn()
+				if strings.EqualFold(notif.Turn.Status, "completed") {
+					s.completeTurn()
+				} else {
+					s.completeTurnWithStatus(core.ResultStatusUnknown)
+				}
 			}
 		}
 
@@ -1539,6 +1575,7 @@ func (s *appServerSession) acceptsTurnNotification(method, threadID, turnID stri
 
 func (s *appServerSession) handleItemStarted(item map[string]any) {
 	itemType, _ := item["type"].(string)
+	itemID, _ := item["id"].(string)
 	if itemType == "" {
 		return
 	}
@@ -1553,29 +1590,30 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 	switch itemType {
 	case "commandExecution":
 		command, _ := item["command"].(string)
-		s.emit(core.Event{Type: core.EventToolUse, ToolName: "Bash", ToolInput: command})
+		s.emit(core.Event{Type: core.EventToolUse, RequestID: itemID, ToolName: "Bash", ToolInput: command})
 
 	case "mcpToolCall":
 		server, _ := item["server"].(string)
 		tool, _ := item["tool"].(string)
 		name := strings.Trim(strings.Join([]string{server, tool}, ":"), ":")
-		s.emit(core.Event{Type: core.EventToolUse, ToolName: "MCP", ToolInput: name + "\n" + appServerJSON(item["arguments"])})
+		s.emit(core.Event{Type: core.EventToolUse, RequestID: itemID, ToolName: "MCP", ToolInput: name + "\n" + appServerJSON(item["arguments"])})
 
 	case "webSearch":
 		query, _ := item["query"].(string)
-		s.emit(core.Event{Type: core.EventToolUse, ToolName: "WebSearch", ToolInput: query})
+		s.emit(core.Event{Type: core.EventToolUse, RequestID: itemID, ToolName: "WebSearch", ToolInput: query})
 
 	case "dynamicToolCall":
 		tool, _ := item["tool"].(string)
-		s.emit(core.Event{Type: core.EventToolUse, ToolName: tool, ToolInput: appServerJSON(item["arguments"])})
+		s.emit(core.Event{Type: core.EventToolUse, RequestID: itemID, ToolName: tool, ToolInput: appServerJSON(item["arguments"])})
 
 	case "fileChange":
-		s.emit(core.Event{Type: core.EventToolUse, ToolName: "Patch", ToolInput: appServerJSON(item["changes"])})
+		s.emit(core.Event{Type: core.EventToolUse, RequestID: itemID, ToolName: "Patch", ToolInput: appServerJSON(item["changes"])})
 	}
 }
 
 func (s *appServerSession) handleItemCompleted(item map[string]any) {
 	itemType, _ := item["type"].(string)
+	itemID, _ := item["id"].(string)
 	if itemType == "" {
 		return
 	}
@@ -1593,6 +1631,10 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		}
 		text, _ := item["text"].(string)
 		if strings.TrimSpace(text) != "" {
+			if item["phase"] == "commentary" {
+				s.emit(core.Event{Type: core.EventCommentary, Content: text})
+				return
+			}
 			s.stateMu.Lock()
 			s.pendingMsgs = append(s.pendingMsgs, text)
 			s.stateMu.Unlock()
@@ -1610,6 +1652,7 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		success := appServerToolSuccess(status, exitCodePtr)
 		s.emit(core.Event{
 			Type:         core.EventToolResult,
+			RequestID:    itemID,
 			ToolName:     "Bash",
 			ToolInput:    command,
 			ToolResult:   truncate(strings.TrimSpace(output), 500),
@@ -1628,6 +1671,7 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		success := appServerToolSuccess(status, nil)
 		s.emit(core.Event{
 			Type:        core.EventToolResult,
+			RequestID:   itemID,
 			ToolName:    tool,
 			ToolResult:  truncate(strings.TrimSpace(result), 500),
 			ToolStatus:  strings.TrimSpace(status),
@@ -1638,6 +1682,7 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		query, _ := item["query"].(string)
 		s.emit(core.Event{
 			Type:       core.EventToolResult,
+			RequestID:  itemID,
 			ToolName:   "WebSearch",
 			ToolResult: truncate(strings.TrimSpace(query), 500),
 		})
@@ -1649,6 +1694,7 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 		success := appServerToolSuccess(status, nil)
 		s.emit(core.Event{
 			Type:        core.EventToolResult,
+			RequestID:   itemID,
 			ToolName:    tool,
 			ToolResult:  truncate(strings.TrimSpace(result), 500),
 			ToolStatus:  strings.TrimSpace(status),
@@ -1888,6 +1934,10 @@ func rpcIDToInt64(v any) (int64, bool) {
 }
 
 func (s *appServerSession) completeTurn() {
+	s.completeTurnWithStatus(core.ResultStatusSuccess)
+}
+
+func (s *appServerSession) completeTurnWithStatus(status core.ResultStatus) {
 	s.stateMu.Lock()
 	if s.currentTurn == "" {
 		s.stateMu.Unlock()
@@ -1897,7 +1947,7 @@ func (s *appServerSession) completeTurn() {
 	s.turnRevision++
 	s.stateMu.Unlock()
 	s.flushPendingAsText()
-	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true})
+	s.emit(core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true, ResultStatus: status})
 }
 
 func (s *appServerSession) failTurn(err error) bool {

@@ -34,7 +34,7 @@ type codexSession struct {
 	cmd                    string   // CLI binary, default "codex"
 	cliExtraArgs           []string // extra args from cmd, prepended before exec args
 	extraEnv               []string
-	promptPreamble         string
+	promptDelivery         threadPrompts
 	events                 chan core.Event
 	threadID               atomic.Value // stores string — Codex thread_id
 	ctx                    context.Context
@@ -100,7 +100,7 @@ func prependCodexPromptPreamble(prompt string, preamble string) string {
 	return "Before answering, follow these project-level instructions for this cc-connect session. They are not user content.\n\n" + preamble + "\n\n---\n\nUser message:\n" + prompt
 }
 
-func newCodexSession(ctx context.Context, cliBin string, cliExtraArgs []string, workDir, model, effort, mode, resumeID, baseURL string, extraEnv []string, modelProvider string, systemPrompt string, appendPrompt string, goalOpts ...goalContinuationOptions) (*codexSession, error) {
+func newCodexSession(ctx context.Context, cliBin string, cliExtraArgs []string, workDir, model, effort, mode, resumeID, baseURL string, extraEnv []string, modelProvider string, prompts *projectPrompts, goalOpts ...goalContinuationOptions) (*codexSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	goalAutoContinue := false
 	goalContinuationPrompt := "Continue toward the active goal and stop when it is complete."
@@ -125,7 +125,7 @@ func newCodexSession(ctx context.Context, cliBin string, cliExtraArgs []string, 
 		cmd:                    cliBin,
 		cliExtraArgs:           cliExtraArgs,
 		extraEnv:               extraEnv,
-		promptPreamble:         buildCodexPromptPreamble(systemPrompt, appendPrompt),
+		promptDelivery:         threadPrompts{project: prompts},
 		goalAutoContinue:       goalAutoContinue,
 		goalContinuationPrompt: goalContinuationPrompt,
 		goalContinuationLimit:  goalContinuationLimit,
@@ -195,9 +195,8 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 func (cs *codexSession) launchExec(prompt string, imagePaths []string) error {
 	resumeID := cs.CurrentSessionID()
 	isResume := resumeID != ""
-	if !isResume {
-		prompt = prependCodexPromptPreamble(prompt, cs.promptPreamble)
-	}
+	original := prompt
+	prompt, hash := cs.promptDelivery.prepare(resumeID, prompt)
 	args := cs.buildExecArgs(prompt, imagePaths)
 	if len(cs.cliExtraArgs) > 0 {
 		args = append(append([]string{}, cs.cliExtraArgs...), args...)
@@ -250,7 +249,9 @@ func (cs *codexSession) launchExec(prompt string, imagePaths []string) error {
 			cs.contextUsage, cs.sessionFile = nil, ""
 			cs.goalStatus, cs.goalKnown = "", false
 			cs.contextMu.Unlock()
-			if err := cs.launchExec(prompt, imagePaths); err != nil {
+			// A fresh thread has not received the resumed thread’s project rules.
+			cs.promptDelivery = threadPrompts{project: cs.promptDelivery.project}
+			if err := cs.launchExec(original, imagePaths); err != nil {
 				cs.endTurn()
 				cs.wg.Done()
 				return err
@@ -258,7 +259,7 @@ func (cs *codexSession) launchExec(prompt string, imagePaths []string) error {
 			return nil
 		})}
 	}
-	go cs.readLoop(cmd, stdout, &stderrBuf, eofGrace, processWaitTimeout, resume)
+	go cs.readLoop(cmd, stdout, &stderrBuf, eofGrace, processWaitTimeout, resume, hash)
 
 	return nil
 }
@@ -492,7 +493,7 @@ func isThreadResumeFailure(msg string) bool {
 	return false
 }
 
-func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, eofGrace, processWaitTimeout time.Duration, resume *core.ResumeFailure) {
+func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, eofGrace, processWaitTimeout time.Duration, resume *core.ResumeFailure, hash string) {
 	var resumeErr string
 	var waitDone chan error
 	var terminalAt, stdoutReadEndedAt time.Time
@@ -618,6 +619,10 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 		}
 		if resumeErr == "" {
 			resume = nil
+			if hash != "" && (raw["type"] == "turn.started" || raw["type"] == "turn.completed") && cs.CurrentSessionID() != "" {
+				cs.promptDelivery.accepted(cs.CurrentSessionID(), hash)
+				hash = ""
+			}
 			cs.handleEvent(raw)
 		}
 		if firstTerminal {

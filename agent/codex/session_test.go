@@ -57,7 +57,7 @@ func TestAvailableReasoningEfforts_IncludesCodexGPT56Levels(t *testing.T) {
 }
 
 func TestBuildExecArgs_IncludesReasoningEffort(t *testing.T) {
-	cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "o3", "high", "full-auto", "", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "o3", "high", "full-auto", "", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestBuildExecArgs_IncludesReasoningEffort(t *testing.T) {
 func TestBuildExecArgs_GPT61SolHighNewAndResume(t *testing.T) {
 	for _, sessionID := range []string{"", "existing-thread"} {
 		t.Run("session="+sessionID, func(t *testing.T) {
-			cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "gpt-6.1-sol", "high", "full-auto", sessionID, "", nil, "", "", "")
+			cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "gpt-6.1-sol", "high", "full-auto", sessionID, "", nil, "", nil)
 			if err != nil {
 				t.Fatalf("newCodexSession: %v", err)
 			}
@@ -109,7 +109,7 @@ func TestBuildExecArgs_GPT61SolHighNewAndResume(t *testing.T) {
 }
 
 func TestBuildExecArgs_IncludesBaseURL(t *testing.T) {
-	cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "o3", "high", "full-auto", "", "https://custom.api.example.com", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "o3", "high", "full-auto", "", "https://custom.api.example.com", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestBuildExecArgs_IncludesBaseURL(t *testing.T) {
 }
 
 func TestBuildExecArgs_IncludesModelProvider(t *testing.T) {
-	cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "openai/gpt-5.3-codex", "", "full-auto", "", "https://router.example.com/api/v1", nil, "shengsuanyun", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "openai/gpt-5.3-codex", "", "full-auto", "", "https://router.example.com/api/v1", nil, "shengsuanyun", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestBuildExecArgs_IncludesModelProvider(t *testing.T) {
 }
 
 func TestBuildExecArgs_ResumeOmitsCdFlag(t *testing.T) {
-	cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "", "", "full-auto", "thread-abc", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "", "", "full-auto", "thread-abc", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestBuildExecArgs_ModeMapping(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.mode, func(t *testing.T) {
-			cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "", "", tc.mode, "", "", nil, "", "", "")
+			cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "", "", tc.mode, "", "", nil, "", nil)
 			if err != nil {
 				t.Fatalf("newCodexSession: %v", err)
 			}
@@ -242,7 +242,7 @@ func TestBuildExecArgs_ResumeUsesSandboxModeConfigOverride(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.mode, func(t *testing.T) {
-			cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "", "", tc.mode, "thread-abc", "", nil, "", "", "")
+			cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "", "", tc.mode, "thread-abc", "", nil, "", nil)
 			if err != nil {
 				t.Fatalf("newCodexSession: %v", err)
 			}
@@ -353,7 +353,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -387,7 +387,7 @@ func TestRefreshContextUsageFromRollout_UsesLastTokenCount(t *testing.T) {
 		t.Fatalf("write rollout: %v", err)
 	}
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", sessionID, "", []string{"CODEX_HOME=" + codexHome}, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", sessionID, "", []string{"CODEX_HOME=" + codexHome}, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -454,7 +454,7 @@ func TestSend_WithImages_PassesImageArgsAndDefaultPrompt(t *testing.T) {
 	t.Setenv("CODEX_ARGS_FILE", argsFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -498,7 +498,7 @@ func TestSend_WithImages_PassesImageArgsAndDefaultPrompt(t *testing.T) {
 // TestCodexSession_ThreadStartedEmitsSessionID 验证首轮启动时立即上报会话 ID，
 // 使 Engine 可以在 turn.completed 之前持久化绑定关系。
 func TestCodexSession_ThreadStartedEmitsSessionID(t *testing.T) {
-	cs, err := newCodexSession(context.Background(), "codex", nil, t.TempDir(), "", "", "", "", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, t.TempDir(), "", "", "", "", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -545,7 +545,7 @@ func TestSend_ResumeWithImages_PlacesSessionBeforeImageFlags(t *testing.T) {
 	t.Setenv("CODEX_ARGS_FILE", argsFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-123", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-123", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -598,7 +598,7 @@ func TestSend_UsesStdinForMultilinePrompt(t *testing.T) {
 	t.Setenv("CODEX_STDIN_FILE", stdinFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-stdin", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-stdin", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -643,7 +643,7 @@ while (-not (Test-Path $env:CODEX_RELEASE_FILE)) { Start-Sleep -Milliseconds 10 
 	t.Setenv("CODEX_RELEASE_FILE", releaseFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-busy", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-busy", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -684,7 +684,7 @@ while (-not (Test-Path $env:CODEX_RELEASE_FILE)) { Start-Sleep -Milliseconds 10 
 }
 
 func TestBeginTurn_CompletedProcessReleaseHasDeadline(t *testing.T) {
-	cs, err := newCodexSession(context.Background(), "codex", nil, t.TempDir(), "", "", "", "thread-stuck", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, t.TempDir(), "", "", "", "thread-stuck", "", nil, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -743,7 +743,7 @@ if ($prompt -eq 'first') {
 	t.Setenv("CODEX_STARTS_FILE", startsFile)
 	t.Setenv("CODEX_FINISHED_FILE", finishedFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-slow-exit", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-slow-exit", "", nil, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -789,7 +789,8 @@ func TestSend_PrependsProjectPromptOnFreshSession(t *testing.T) {
 	t.Setenv("CODEX_STDIN_FILE", stdinFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", "You are Linear Reporter.", "Always invoke linear-bug-intake.")
+	project := newProjectPrompts(workDir, "demo", "You are Linear Reporter.", "Always invoke linear-bug-intake.")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", project)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -807,6 +808,22 @@ func TestSend_PrependsProjectPromptOnFreshSession(t *testing.T) {
 	for _, want := range wantParts {
 		waitForFileContains(t, stdinFile, want)
 	}
+	waitForDoneResult(t, cs.Events())
+
+	// The exec backend learns the thread ID only after launching the CLI.
+	if err := cs.Send("follow-up", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitForDoneResult(t, cs.Events())
+	if got, err := os.ReadFile(stdinFile); err != nil || strings.TrimSpace(string(got)) != "follow-up" {
+		t.Fatalf("unchanged prompt was repeated: %q, err=%v", got, err)
+	}
+	project.update("", "updated rule")
+	if err := cs.Send("next turn", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitForDoneResult(t, cs.Events())
+	waitForFileContains(t, stdinFile, "updated rule")
 }
 
 func TestSend_HandlesLargeJSONLines(t *testing.T) {
@@ -841,7 +858,7 @@ func TestSend_HandlesLargeJSONLines(t *testing.T) {
 	t.Setenv("CODEX_PAYLOAD_FILE", payloadFile)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -1067,7 +1084,7 @@ func indexOf(args []string, target string) int {
 }
 
 func TestCodexSession_ContinueSessionTreatedAsFresh(t *testing.T) {
-	s, err := newCodexSession(context.Background(), "codex", nil, "/tmp", "", "", "full-auto", core.ContinueSession, "", nil, "", "", "")
+	s, err := newCodexSession(context.Background(), "codex", nil, "/tmp", "", "", "full-auto", core.ContinueSession, "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -1109,7 +1126,7 @@ func TestClose_ForceKillsProcessGroupAfterGracefulTimeout(t *testing.T) {
 		codexSessionForceKillWait = oldForceKillWait
 	})
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -1182,7 +1199,7 @@ func TestClose_ForceKillsProcessStillRunningAfterTurnCompleted(t *testing.T) {
 		codexSessionForceKillWait = oldForceKillWait
 	})
 
-	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", "", "")
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "", "", nil, "", nil)
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
@@ -1330,7 +1347,7 @@ func TestGoalContinuationResultAllowsImmediateNextSend(t *testing.T) {
 	ps := `[Console]::Out.WriteLine('{"type":"turn.completed"}'); Start-Sleep -Milliseconds 100`
 	writeFakeCodexScript(t, bin, script, ps)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	cs, err := newCodexSession(context.Background(), "codex", nil, dir, "", "", "", "thread-goal", "", nil, "", "", "", goalContinuationOptions{Enabled: true})
+	cs, err := newCodexSession(context.Background(), "codex", nil, dir, "", "", "", "thread-goal", "", nil, "", nil, goalContinuationOptions{Enabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -487,6 +487,7 @@ func main() {
 			"show_workdir_indicator", showWorkdir,
 			"status_footer_platforms", statusFooterPlatforms)
 		engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
+		engine.SetGeneratedFileLimit(resolveMaxAttachmentSize(cfg))
 		engine.SetFilterExternalSessions(proj.FilterExternalSessions != nil && *proj.FilterExternalSessions)
 		engine.SetBaseWorkDir(workDir)
 		engine.SetProjectStateStore(projectState)
@@ -617,6 +618,7 @@ func main() {
 			mode, tm, tool, tmlen, toollen, _, _, hideAgentFooter := config.EffectiveDisplay(cfg, &proj)
 			historyMaxLen := config.EffectiveHistoryMaxLen(cfg, &proj)
 			engine.SetDisplayConfig(core.DisplayCfg{
+				FinalOnly:        cfg.Display.FinalOnly,
 				Mode:             mode,
 				CardMode:         config.EffectiveCardMode(cfg, &proj),
 				ThinkingMessages: tm,
@@ -1927,7 +1929,7 @@ func applyHistoryBootstrapConfig(proj *config.ProjectConfig, engine *core.Engine
 }
 
 // reloadConfig re-reads config.toml and applies hot-reloadable settings
-// (display, providers, commands) to the given engine.
+// (display, providers, project prompts, commands) to the given engine.
 func reloadConfig(configPath, projName string, engine *core.Engine) (*core.ConfigReloadResult, error) {
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -1953,10 +1955,24 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		return nil, fmt.Errorf("project %q not found in config", projName)
 	}
 
+	if target, ok := engine.GetAgent().(core.ProjectPromptReloader); ok && engine.GetAgent().Name() == proj.Agent.Type {
+		for _, key := range []string{"system_prompt", "append_system_prompt"} {
+			if value, present := proj.Agent.Options[key]; present {
+				if _, ok := value.(string); !ok {
+					return nil, fmt.Errorf("project %q: %s must be a string", projName, key)
+				}
+			}
+		}
+		system, _ := proj.Agent.Options["system_prompt"].(string)
+		extra, _ := proj.Agent.Options["append_system_prompt"].(string)
+		target.ReloadProjectPrompts(system, extra)
+	}
+
 	// Reload display config (includes legacy quiet → display mapping)
 	mode, tm, tool, tmlen, toollen, showCtx, showFooter, hideAgentFooter := config.EffectiveDisplay(cfg, proj)
 	historyMaxLen := config.EffectiveHistoryMaxLen(cfg, proj)
 	engine.SetDisplayConfig(core.DisplayCfg{
+		FinalOnly:        cfg.Display.FinalOnly,
 		Mode:             mode,
 		CardMode:         config.EffectiveCardMode(cfg, proj),
 		ThinkingMessages: tm,
@@ -2035,6 +2051,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
+	engine.SetGeneratedFileLimit(resolveMaxAttachmentSize(cfg))
 
 	applyDedupConfig(cfg, engine)
 	// Reload filter_external_sessions

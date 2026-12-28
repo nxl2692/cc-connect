@@ -23,7 +23,7 @@ func TestHTTPQuota_RefreshesTokenAfterLongWait(t *testing.T) {
 		q := testQuota(t, &quotaRegistry{}, testLimits(1, 100), "token")
 		takeQuota(t, q, quotaTarget{recipient: "user"}).finish(true)
 		refreshes, sends := 0, 0
-		p := &Platform{quota: q, agentID: "1", tokenCache: tokenCache{token: "old", expiresAt: time.Now().Add(30 * time.Second)}}
+		p := &Platform{quota: q, agentID: "1", wecomAPI: wecomAPI{tokenCache: tokenCache{token: "old", expiresAt: time.Now().Add(30 * time.Second)}}}
 		p.apiClient = &http.Client{Transport: quotaRoundTripper(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/cgi-bin/gettoken" {
 				refreshes++

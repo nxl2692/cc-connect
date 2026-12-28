@@ -95,7 +95,7 @@ func TestEngineSendImages_CompatibilityAndAttachmentSwitch(t *testing.T) {
 				if !reflect.DeepEqual(p.files, files) {
 					t.Fatal("following file was not sent")
 				}
-				e.attachmentSendEnabled = false
+				e.SetAttachmentSendEnabled(false)
 				beforeGroups, beforeImages := len(p.groups), len(p.images)
 				if err := send(images, nil); !errors.Is(err, ErrAttachmentSendDisabled) {
 					t.Fatal(err)

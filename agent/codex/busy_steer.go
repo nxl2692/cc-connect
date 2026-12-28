@@ -25,6 +25,16 @@ func (s *appServerSession) SupportsBusySteer() bool { return true }
 // cancelled context or a session torn down mid-request leave delivery unknown,
 // so they are reported as an unconfirmed result with a plain error.
 func (s *appServerSession) SendBusySteer(ctx context.Context, text, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (core.SteerResult, error) {
+	return s.steerInput(ctx, "", text, messageID, images, files)
+}
+func (s *appServerSession) SendPinnedSteer(ctx context.Context, expected, text, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (core.SteerResult, error) {
+	if expected == "" || s.ActiveTurnID() != expected {
+		return core.SteerResult{}, &core.SteerNotAcceptedError{Err: fmt.Errorf("codex app-server: selected turn ended")}
+	}
+	return s.steerInput(ctx, expected, text, messageID, images, files)
+}
+
+func (s *appServerSession) steerInput(ctx context.Context, pinned, text, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (core.SteerResult, error) {
 	if !s.alive.Load() {
 		return core.SteerResult{}, &core.SteerNotAcceptedError{Err: fmt.Errorf("codex app-server: session is closed")}
 	}
@@ -32,18 +42,13 @@ func (s *appServerSession) SendBusySteer(ctx context.Context, text, messageID st
 		return core.SteerResult{}, &core.SteerNotAcceptedError{Err: err}
 	}
 
-	prompt := text
-	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
-		prompt = core.AppendFileRefs(prompt, filePaths)
-	}
-	prompt, imagePaths, err := s.stageImages(prompt, images)
+	prompt, imagePaths, err := s.stageTurnInput(text, messageID, images, files)
 	if err != nil {
 		// Staging runs before anything is written, so nothing reached the turn.
 		return core.SteerResult{}, &core.SteerNotAcceptedError{Err: fmt.Errorf("codex app-server: %w", err)}
 	}
 
-	reported, expected, err := s.steerCurrentTurn(ctx, codexTurnInput(prompt, imagePaths))
+	reported, expected, err := s.steerCurrentTurn(ctx, codexTurnInput(prompt, imagePaths), pinned)
 	if expected == "" && err == nil {
 		return core.SteerResult{}, &core.SteerNotAcceptedError{Err: fmt.Errorf("codex app-server: no turn in flight")}
 	}

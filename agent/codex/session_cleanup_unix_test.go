@@ -43,7 +43,7 @@ func TestCompletedExecCleanupDiagnostics(t *testing.T) {
 			if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			cs, err := newCodexSession(context.Background(), cli, nil, dir, "", "", "", "", "", nil, "", "", "")
+			cs, err := newCodexSession(context.Background(), cli, nil, dir, "", "", "", "", "", nil, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}

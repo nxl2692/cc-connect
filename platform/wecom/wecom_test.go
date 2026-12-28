@@ -1,6 +1,7 @@
 package wecom
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -10,7 +11,7 @@ import (
 )
 
 func TestWeComAPIURL_DefaultBase(t *testing.T) {
-	p := &Platform{}
+	p := &wecomAPI{}
 	got := p.wecomAPIURL("/cgi-bin/gettoken", url.Values{
 		"corpid":     []string{"ww-test"},
 		"corpsecret": []string{"sec-test"},
@@ -22,7 +23,7 @@ func TestWeComAPIURL_DefaultBase(t *testing.T) {
 }
 
 func TestWeComAPIURL_CustomBase(t *testing.T) {
-	p := &Platform{apiBaseURL: "https://wecom.internal.example.com/"}
+	p := &wecomAPI{apiBaseURL: "https://wecom.internal.example.com/"}
 	got := p.wecomAPIURL("/cgi-bin/message/send", url.Values{
 		"access_token": []string{"tok"},
 	})
@@ -91,7 +92,7 @@ func (f *fakeWeComTokenRT) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 func TestGetAccessToken_ZeroExpiresIn_FallsBackToDefault(t *testing.T) {
-	p := &Platform{
+	p := &wecomAPI{
 		corpID:     "ww_test",
 		corpSecret: "sec_test",
 		apiBaseURL: defaultAPIBaseURL,
@@ -101,7 +102,7 @@ func TestGetAccessToken_ZeroExpiresIn_FallsBackToDefault(t *testing.T) {
 	}
 
 	before := time.Now()
-	tok, err := p.getAccessToken()
+	tok, err := p.getAccessToken(context.Background())
 	if err != nil {
 		t.Fatalf("getAccessToken() error = %v", err)
 	}
@@ -119,7 +120,7 @@ func TestGetAccessToken_ZeroExpiresIn_FallsBackToDefault(t *testing.T) {
 }
 
 func TestGetAccessToken_NormalExpiresIn_AppliesBuffer(t *testing.T) {
-	p := &Platform{
+	p := &wecomAPI{
 		corpID:     "ww_test",
 		corpSecret: "sec_test",
 		apiBaseURL: defaultAPIBaseURL,
@@ -129,7 +130,7 @@ func TestGetAccessToken_NormalExpiresIn_AppliesBuffer(t *testing.T) {
 	}
 
 	before := time.Now()
-	if _, err := p.getAccessToken(); err != nil {
+	if _, err := p.getAccessToken(context.Background()); err != nil {
 		t.Fatalf("getAccessToken() error = %v", err)
 	}
 	// 7200 - 60 buffer = 7140s = 119 min. Allow a wide tolerance for elapsed time.
@@ -138,4 +139,3 @@ func TestGetAccessToken_NormalExpiresIn_AppliesBuffer(t *testing.T) {
 		t.Errorf("tokenCache window for expires_in=7200 = %v, want ~7140s (110-120min)", window)
 	}
 }
-

@@ -3,6 +3,7 @@ package wecom
 import (
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -157,8 +158,18 @@ func wsImageFileName(img core.ImageAttachment) string {
 	}
 }
 
+func (p *WSPlatform) AutoSendFiles() bool { return p.autoSendFiles }
+
+func (p *WSPlatform) SendGeneratedFile(ctx context.Context, rctx any, file core.FileAttachment) error {
+	return p.sendFile(ctx, rctx, file, true)
+}
+
 // SendFile uploads and sends a file through the WeCom AI Bot WebSocket API.
 func (p *WSPlatform) SendFile(ctx context.Context, rctx any, file core.FileAttachment) error {
+	return p.sendFile(ctx, rctx, file, false)
+}
+
+func (p *WSPlatform) sendFile(ctx context.Context, rctx any, file core.FileAttachment, automatic bool) (result error) {
 	rc, ok := rctx.(wsReplyContext)
 	if !ok {
 		return fmt.Errorf("wecom-ws: SendFile: invalid reply context type %T", rctx)
@@ -170,6 +181,27 @@ func (p *WSPlatform) SendFile(ctx context.Context, rctx any, file core.FileAttac
 		return fmt.Errorf("wecom-ws: file data is empty")
 	}
 
+	// A model may have already invoked the file CLI in this callback.
+	// Never replay that upload automatically, even on an uncertain ACK.
+	if p.autoSendFiles && rc.state != nil {
+		h := sha256.New()
+		h.Write([]byte(wsFileFileName(file)))
+		h.Write([]byte{0})
+		h.Write(file.Data)
+		var key [32]byte
+		copy(key[:], h.Sum(nil))
+		rc.state.fileMu.Lock()
+		defer rc.state.fileMu.Unlock()
+		if prev, found := rc.state.fileResults[key]; automatic && found {
+			return prev
+		}
+		defer func() {
+			if rc.state.fileResults == nil {
+				rc.state.fileResults = make(map[[32]byte]error)
+			}
+			rc.state.fileResults[key] = result
+		}()
+	}
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
 	mediaID, err := p.uploadWSMedia(ctx, "file", wsFileFileName(file), file.Data)

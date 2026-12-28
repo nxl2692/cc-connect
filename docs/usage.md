@@ -218,6 +218,8 @@ A session started in a group chat is named `<chat> · <sender>` (for example `Re
 
 ### Default steering while busy
 
+For WeCom WebSocket with Codex app-server, `busy_message_mode = "ask"` queues each request and offers the sender a choice to keep it queued or supplement the current turn. Enabling `[background]` adds a new-task option for eligible chats. Both sessions share a working directory. See [example settings](wecom-ask.example.toml).
+
 Set `busy_message_mode = "steer"` at the project level to send ordinary text, files, and images as supplements to the same running task, without `/ps`. File-only and image-only messages are supported. Omitting it, or setting `"queue"`, keeps the default queue behavior. Values are case-insensitive and surrounding whitespace is ignored.
 
 ```toml

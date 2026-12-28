@@ -5,7 +5,7 @@ import "errors"
 // sendInteractiveAgent is the sole AgentSession.Send handoff for an accepted
 // interactive message. A committed voice retains its generation while it is
 // queued; every send path must consume or abandon that receipt here.
-func (e *Engine) sendInteractiveAgent(as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment, voiceReceipt, inboundReceipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+func (e *Engine) sendInteractiveAgent(as turnSender, prompt, messageID string, images []ImageAttachment, files []FileAttachment, voiceReceipt, inboundReceipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
 	if voiceReceipt != nil {
 		defer e.admissions.abandonVoice(voiceReceipt)
 	}

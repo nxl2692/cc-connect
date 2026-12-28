@@ -9,6 +9,7 @@ import Home from '@/pages/Home';
 import ProjectList from '@/pages/Projects/ProjectList';
 import ProjectDetail from '@/pages/Projects/ProjectDetail';
 import ChatList from '@/pages/Chat/ChatList';
+import SessionProgress from '@/pages/Chat/SessionProgress';
 import ChatView from '@/pages/Chat/ChatView';
 import Schedule from '@/pages/Schedule/Schedule';
 import SystemConfig from '@/pages/System/Config';
@@ -28,6 +29,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 
 // The key gives each project a page of its own, so that nothing of one is left over in another.
 const ProjectPage = () => <ProjectDetail key={useParams().name} />;
+const ProgressPage = () => <SessionProgress key={useParams().name} />;
 const ChatPage = () => <ChatView key={useParams().name} />;
 
 /** Leads to a new address and keeps what follows the path. */
@@ -65,6 +67,7 @@ export default function App() {
         <Route path="/login" element={isAuthenticated ? <Navigate to="/" replace /> : <Login />} />
         <Route element={<ProtectedRoute><Layout /></ProtectedRoute>}>
           <Route index element={<Home />} />
+          <Route path="progress/:name" element={<ProgressPage />} />
           <Route path="chats" element={<ChatList />} />
           <Route path="chats/:name/:session?" element={<ChatPage />} />
           <Route path="schedule" element={<Schedule />} />

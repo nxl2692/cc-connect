@@ -27,7 +27,7 @@ func TestAppServerSession_WorkspaceDependenciesRegistration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTransportTestSession(t)
 			s.url = tc.url
-			s.workspaceDependencies.Enabled = tc.enabled
+			s.workspaceDependencies = workspaceDependenciesConfig{Enabled: tc.enabled, RuntimeRoot: t.TempDir()}
 			s.pending = make(map[int64]chan rpcResponseEnvelope)
 			var gotMethod string
 			var gotTools []map[string]any
@@ -63,6 +63,73 @@ func TestAppServerSession_WorkspaceDependenciesRegistration(t *testing.T) {
 				}
 			} else if gotTools != nil {
 				t.Fatalf("unexpected tool definitions: %v", gotTools)
+			}
+		})
+	}
+}
+
+func TestAppServerSession_ResumedWorkspaceContext(t *testing.T) {
+	root := writeTestWorkspaceDependenciesRuntime(t)
+	for _, tc := range []struct {
+		name, resumeID, root string
+		enabled, wantContext bool
+	}{
+		{"legacy thread", "thread-1", root, true, true},
+		{"new thread", "", root, true, false},
+		{"disabled", "thread-1", root, false, false},
+		{"invalid runtime", "thread-1", t.TempDir(), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTransportTestSession(t)
+			s.currentTurn = ""
+			s.workspaceDependencies = workspaceDependenciesConfig{Enabled: tc.enabled, RuntimeRoot: tc.root}
+			type turnParams struct {
+				ThreadID          string
+				Input             []struct{ Text string }
+				AdditionalContext map[string]struct{ Kind, Value string }
+			}
+			turns := make(chan turnParams, 1)
+			s.stdin = transportTestWriter(func(p []byte) (int, error) {
+				var req struct {
+					ID     int64
+					Method string
+					Params turnParams
+				}
+				if err := json.Unmarshal(p, &req); err != nil {
+					return 0, err
+				}
+				switch req.Method {
+				case "turn/start":
+					turns <- req.Params
+				case "thread/start", "thread/resume":
+				default:
+					return 0, fmt.Errorf("unexpected request %s", req.Method)
+				}
+				s.handleResponse(rpcResponseEnvelope{ID: req.ID, Result: json.RawMessage(`{"thread":{"id":"thread-1"},"turn":{"id":"turn-1"}}`)})
+				return len(p), nil
+			})
+			if err := s.ensureThread(tc.resumeID); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				if err := s.Send("export", "", nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				params := <-turns
+				if params.ThreadID != "thread-1" || len(params.Input) != 1 || params.Input[0].Text != "export" {
+					t.Fatal("workspace context changed the thread or user message")
+				}
+				if tc.wantContext && i == 0 {
+					item := params.AdditionalContext["cc-connect-workspace"]
+					if item.Kind != "application" || !strings.Contains(item.Value, strings.TrimSuffix(fmt.Sprintf("%q", root), "\"")) ||
+						!strings.Contains(item.Value, "Python") || !strings.Contains(item.Value, "@oai/artifact-tool") ||
+						strings.Contains(item.Value, "browser automation") {
+						t.Fatalf("unexpected workspace context: %v", item)
+					}
+				} else if params.AdditionalContext != nil {
+					t.Fatal("unexpected workspace context")
+				}
+				s.completeTurn()
 			}
 		})
 	}

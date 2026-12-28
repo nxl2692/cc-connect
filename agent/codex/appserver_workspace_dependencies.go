@@ -22,6 +22,31 @@ func (s *appServerSession) workspaceDependenciesEnabled() bool {
 	return s.workspaceDependencies.Enabled && appServerListenURL(s.url) == ""
 }
 
+// thread/resume cannot register dynamic tools. Validate the runtime once
+// per resume, without letting a slow filesystem block ordinary conversation.
+func (s *appServerSession) loadResumedWorkspaceContext() string {
+	root := s.workspaceDependencies.RuntimeRoot
+	result := make(chan string, 1)
+	go func() {
+		text, err := describeWorkspaceDependencies(root, true)
+		if err != nil {
+			slog.Debug("codex app-server: document runtime unavailable on resume", "error", err)
+			text = ""
+		}
+		result <- text
+	}()
+	timer := time.NewTimer(workspaceLookupTimeout)
+	defer timer.Stop()
+	select {
+	case text := <-result:
+		return text
+	case <-timer.C:
+		slog.Warn("codex app-server: document runtime lookup timed out on resume")
+	case <-s.contextDone():
+	}
+	return ""
+}
+
 func (s *appServerSession) handleDynamicToolCall(rawID, paramsRaw json.RawMessage) {
 	if !s.workspaceDependenciesEnabled() {
 		s.rejectDynamicToolCall(rawID)

@@ -116,6 +116,25 @@ type QuotedQuestionReplyPolicy interface {
 	RequiresQuotedQuestionReply(replyCtx any) bool
 }
 
+// QuotedMessageChoices identifies platforms that preserve explicit reply quotes.
+type QuotedMessageChoices interface {
+	SupportsQuotedMessageChoices(replyCtx any) bool
+}
+
+// QueueChoiceCardSender opts into busy-session buttons. The adapter must
+// bind the click to the original conversation and set Message.QueueChoiceID.
+// Actions 1 and 2 match quoted replies. Only a three-button card may send 3.
+type QueueChoiceCardSender interface {
+	ReplyQueueChoice(ctx context.Context, replyCtx any, choiceID string, card *Card) error
+}
+
+// QueueCardUpdate belongs to a single authenticated click. A platform may
+// only allow one replacement within a short window after receiving the event.
+type QueueCardUpdate struct {
+	Deadline time.Time
+	Replace  func(ctx context.Context, title string) error
+}
+
 // RelayGroupVisibilityTarget is an optional interface for platforms that
 // want to customise the session key used when echoing relay request /
 // response messages into the group chat for visibility.  Platforms that
@@ -255,6 +274,12 @@ func AgentSystemPromptForLang(lang Language) string {
 		"\n\n" + i18nT(lang, MsgAgentTimerToolPrompt) +
 		"\n\n" + i18nT(lang, MsgAgentRelayToolPrompt) +
 		agentSystemPromptFooter
+}
+
+// ProjectPromptReloader applies updated project instructions to future turns,
+// including turns in active and resumed conversations.
+type ProjectPromptReloader interface {
+	ReloadProjectPrompts(system, extra string)
 }
 
 // SystemPromptSupporter is an optional marker interface for agents that
@@ -550,6 +575,18 @@ type PermissionResult struct {
 // continues working. False means there is no active turn; use normal Send instead.
 type UserInputSteerer interface {
 	SteerUserInput(prompt string) (bool, error)
+}
+
+// ActiveTurnSteerer can bind a queued message (including attachments) to
+// the original turn. Implementations never start a new turn on a mismatch.
+type ActiveTurnSteerer interface {
+	ActiveTurnID() string
+	SendPinnedSteer(ctx context.Context, expectedTurnID, prompt, messageID string, images []ImageAttachment, files []FileAttachment) (SteerResult, error)
+}
+
+// TurnSteeringProvider advertises steering before its agent session has started.
+type TurnSteeringProvider interface {
+	SupportsTurnSteering() bool
 }
 
 // PerTurnProcessSession is an optional interface for agent sessions whose

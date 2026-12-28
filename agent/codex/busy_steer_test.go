@@ -191,3 +191,18 @@ func TestCodexSession_SpawnsProcessPerTurn(t *testing.T) {
 		t.Fatal("SpawnsProcessPerTurn() = false: exec mode starts one codex process per turn")
 	}
 }
+
+func TestAppServerSession_SendPinnedSteerDoesNotCrossTurns(t *testing.T) {
+	s := newBusySteerSession("second")
+	w := &steerWriter{s: s, replyTurn: "second"}
+	s.stdin = w
+	_, err := s.SendPinnedSteer(t.Context(), "first", "more", "id", nil, nil)
+	var rejected *core.SteerNotAcceptedError
+	if !errors.As(err, &rejected) || w.request.Method != "" {
+		t.Fatal("stale choice reached the next turn")
+	}
+	result, err := s.SendPinnedSteer(t.Context(), "second", "more", "id", nil, nil)
+	if err != nil || result.Disposition != core.SteerQueued || w.request.Params["expectedTurnId"] != "second" {
+		t.Fatal("current turn did not receive the supplement")
+	}
+}

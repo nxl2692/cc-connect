@@ -15,6 +15,7 @@ const busySteerAckTimeout = 30 * time.Second
 // retain their ownership; disabling steer only stops new native dispatch.
 func (e *Engine) SetBusyMessageMode(mode string) {
 	enabled := strings.EqualFold(strings.TrimSpace(mode), "steer")
+	e.busyMessageAsk.Store(strings.EqualFold(strings.TrimSpace(mode), "ask"))
 	e.busyMessageSteer.Store(enabled)
 	if !enabled {
 		return
@@ -101,6 +102,12 @@ func (e *Engine) enqueueBusyInput(p Platform, msg *Message, key string, preferSt
 		return true // an already accepted delivery must not enter the queue twice
 	}
 	q := queuedBusyInput(p, msg)
+	q.queuedAt = time.Now()
+	q.progressKey = e.progress.nextQueueKey()
+	q.chatName = msg.ChatName
+	if e.busyMessageAsk.Load() && !preferSteer && notice == MsgMessageQueued && session != nil && session.Busy() && !state.stopped && !state.restartQueuedOnExit && busySteerEligible(msg) && !msg.QuietQueueNotice && msg.UserID != "" {
+		e.offerQueueChoiceLocked(state, p, msg, &q)
+	}
 	q.steerWhenReady = preferSteer && busySteerEligible(msg) && !state.stopped && !state.restartQueuedOnExit &&
 		session != nil && session.Busy() &&
 		(state.steerStarting || (!state.steerAdmissionClosed && !state.steerHandoff))
@@ -157,7 +164,10 @@ func (e *Engine) enqueueBusyInput(p Platform, msg *Message, key string, preferSt
 			close(receipt)
 		}()
 	} else {
-		if !msg.QuietQueueNotice {
+		if q.choice != nil {
+			summary := requestSummary(strings.TrimSpace(strings.TrimPrefix(q.content, msg.ExtraContent)), q.images, q.files)
+			e.replyQueueChoice(p, msg.ReplyCtx, q.choice.id, queueDepth, summary, q.choice.newTask)
+		} else if !msg.QuietQueueNotice {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
 		}
 		close(receipt)

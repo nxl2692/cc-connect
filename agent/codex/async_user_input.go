@@ -45,7 +45,7 @@ func (s *appServerSession) handleAsyncUserInput(item map[string]any) bool {
 }
 
 func (s *appServerSession) SteerUserInput(prompt string) (bool, error) {
-	reported, expected, err := s.steerCurrentTurn(s.ctx, codexTurnInput(prompt, nil))
+	reported, expected, err := s.steerCurrentTurn(s.ctx, codexTurnInput(prompt, nil), "")
 	if expected == "" && err == nil {
 		return false, nil
 	}
@@ -66,11 +66,11 @@ func (s *appServerSession) SteerUserInput(prompt string) (bool, error) {
 //
 // ctx only bounds how long acceptance is awaited, not the model run. The error
 // is returned unwrapped so callers can classify it and add their own context.
-func (s *appServerSession) steerCurrentTurn(ctx context.Context, input []map[string]any) (string, string, error) {
+func (s *appServerSession) steerCurrentTurn(ctx context.Context, input []map[string]any, pinned string) (string, string, error) {
 	s.stateMu.Lock()
 	expected := s.currentTurn
 	s.stateMu.Unlock()
-	if expected == "" {
+	if expected == "" || (pinned != "" && expected != pinned) {
 		return "", "", nil
 	}
 	params := map[string]any{
@@ -103,3 +103,9 @@ func (s *appServerSession) steerCurrentTurn(ctx context.Context, input []map[str
 }
 
 var _ core.UserInputSteerer = (*appServerSession)(nil)
+
+func (s *appServerSession) ActiveTurnID() string {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.currentTurn
+}

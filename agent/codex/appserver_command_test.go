@@ -102,8 +102,13 @@ func TestAppServerSession_UsesConfiguredCommandAndArguments(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	agent := a.(*Agent)
 	for _, resumeID := range []string{"", "saved-thread"} {
-		s, err := a.StartSession(ctx, resumeID)
+		override := ""
+		if resumeID != "" {
+			override = "pinned-model"
+		}
+		s, err := agent.StartSessionWithModel(ctx, resumeID, override)
 		if err != nil {
 			t.Fatalf("start with configured command (resume %q): %v", resumeID, err)
 		}
@@ -112,6 +117,9 @@ func TestAppServerSession_UsesConfiguredCommandAndArguments(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = s.Close()
+	}
+	if agent.GetModel() != "test-model" {
+		t.Fatal("session override changed the shared model")
 	}
 	data, err := os.ReadFile(trace)
 	if err != nil {
@@ -128,10 +136,19 @@ func TestAppServerSession_UsesConfiguredCommandAndArguments(t *testing.T) {
 		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
 			t.Fatal(err)
 		}
+		wantModel := "test-model"
+		if turns > 0 {
+			wantModel = "pinned-model"
+		}
 		if record.Args != nil {
-			want := append(append([]string{}, cmd[1:]...), "app-server", "-c", `model="test-model"`, "-c", `model_reasoning_effort="high"`)
+			want := append(append([]string{}, cmd[1:]...), "app-server", "-c", fmt.Sprintf("model=%q", wantModel), "-c", `model_reasoning_effort="high"`)
 			if !reflect.DeepEqual(record.Args, want) {
 				t.Fatalf("launched args = %q, want %q", record.Args, want)
+			}
+		}
+		if record.Method == "thread/resume" || record.Method == "thread/start" || record.Method == "turn/start" {
+			if record.Params["model"] != wantModel {
+				t.Fatalf("%s model = %v, want %s", record.Method, record.Params["model"], wantModel)
 			}
 		}
 		switch record.Method {
@@ -180,7 +197,7 @@ func TestAppServerCommandProcess(t *testing.T) {
 		result := map[string]any{}
 		switch request["method"] {
 		case "thread/start", "thread/resume":
-			result = map[string]any{"thread": map[string]any{"id": "saved-thread"}, "model": "test-model", "reasoningEffort": "high"}
+			result = map[string]any{"thread": map[string]any{"id": "saved-thread"}, "model": request["params"].(map[string]any)["model"], "reasoningEffort": "high"}
 		case "turn/start":
 			result = map[string]any{"turn": map[string]any{"id": "test-turn"}}
 		}

@@ -126,3 +126,24 @@ test('the small links are easy to tap on a phone', async () => {
   assert.deepEqual([await hits(-21.5), await hits(21.5)], [true, true]);
   await page.context().close();
 });
+
+test('live usage opens the selected person and project without Bridge', async () => {
+  const page = await app.open('/', { api: {
+    ...api,
+    '/status': { ...api['/status'], read_only_progress: true },
+    '/usage': { sampled_at: '2026-01-01T10:00:00Z', using_users: 1, running_users: 1, queued_users: 1,
+      recent_users: 1, processing_sessions: 1, queued_messages: 2,
+      users: [{ user_id: 'a+b', user_name: 'Alice', platform: 'wecom', projects: ['demo'],
+        last_seen: '2026-01-01T10:00:00Z', processing_sessions: 1, queued_messages: 2 }] },
+  } });
+  try {
+    await page.getByRole('link', { name: 'Alice' }).click();
+    await page.getByText('Read-only progress').waitFor();
+    const url = new URL(page.url());
+    assert.equal(url.pathname, '/progress/demo');
+    assert.equal(url.searchParams.get('user'), 'a+b');
+    assert.equal(url.searchParams.get('platform'), 'wecom');
+  } finally {
+    await page.context().close();
+  }
+});

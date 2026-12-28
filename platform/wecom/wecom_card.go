@@ -84,9 +84,7 @@ func buildWeComTemplateCard(card *core.Card) (map[string]any, error) {
 		payload["card_type"] = "button_interaction"
 		payload["button_list"] = buttons
 		// WeCom marks task_id required for button_interaction and rejects the
-		// message without it (errcode non-zero). On the WebSocket ReplyCard path
-		// the frame is fire-and-forget, so the permission prompt simply never
-		// reaches the user.
+		// message without it (errcode non-zero).
 		payload["task_id"] = newCardTaskID()
 		// main_title.title is required for button_interaction as well. Cards
 		// normally carry a header; this keeps a header-less button card

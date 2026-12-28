@@ -3852,6 +3852,32 @@ func TestRemoveGlobalProvider_CleansUpProviderRefs(t *testing.T) {
 	}
 }
 
+// Explicit final-only delivery is opt-in, independent from quiet display mode.
+func TestDisplayFinalOnlyParsing(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		var cfg Config
+		text := "[display]\nmode = \"quiet\"\nfinal_only = "
+		if enabled {
+			text += "true"
+		} else {
+			text += "false"
+		}
+		if _, err := toml.Decode(text, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Display.FinalOnly != enabled {
+			t.Fatalf("final_only = %t, want %t", cfg.Display.FinalOnly, enabled)
+		}
+	}
+	var cfg Config
+	if _, err := toml.Decode("[display]\nmode = \"quiet\"", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Display.FinalOnly {
+		t.Fatal("final-only delivery unexpectedly enabled by default")
+	}
+}
+
 // A [[commands]] entry may set quiet; it defaults to false.
 func TestCommandConfig_Quiet(t *testing.T) {
 	raw := `
@@ -3887,6 +3913,7 @@ func TestLoad_BusyMessageMode(t *testing.T) {
 				{name: "omitted"},
 				{name: "empty", option: `busy_message_mode = ""`},
 				{name: "queue", option: `busy_message_mode = "queue"`, want: "queue"},
+				{name: "ask", option: `busy_message_mode = "ask"`, want: "ask"},
 				{name: "steer", option: `busy_message_mode = "steer"`, want: "steer"},
 				{name: "case and whitespace", option: `busy_message_mode = "  StEeR  "`, want: "  StEeR  "},
 				{name: "queue case and whitespace", option: `busy_message_mode = "  QuEuE  "`, want: "  QuEuE  "},

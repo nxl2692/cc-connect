@@ -419,9 +419,9 @@ func checkResumeOptions(t *testing.T, workDir, wantCwd string) {
 	stdin := &lockedWriteCloser{}
 	s := &appServerSession{
 		ctx:     ctx,
-		workDir: workDir,
 		stdin:   stdin,
 		pending: make(map[int64]chan rpcResponseEnvelope),
+		workDir: workDir,
 	}
 
 	done := make(chan error, 1)
@@ -1608,14 +1608,13 @@ func newSendTestSession(t *testing.T, currentTurn string, pendingMsgs ...string)
 	t.Cleanup(cancel)
 	stdin := &lockedWriteCloser{}
 	s := &appServerSession{
-		ctx:          ctx,
-		cancel:       cancel,
-		events:       make(chan core.Event, 8),
-		stdin:        stdin,
-		pending:      make(map[int64]chan rpcResponseEnvelope),
-		preambleSent: true,
-		currentTurn:  currentTurn,
-		pendingMsgs:  append([]string(nil), pendingMsgs...),
+		ctx:         ctx,
+		cancel:      cancel,
+		events:      make(chan core.Event, 8),
+		stdin:       stdin,
+		pending:     make(map[int64]chan rpcResponseEnvelope),
+		currentTurn: currentTurn,
+		pendingMsgs: append([]string(nil), pendingMsgs...),
 	}
 	s.alive.Store(true)
 	s.threadID.Store("thread-1")
@@ -1763,5 +1762,80 @@ func TestAppServerSessionRejectsWrongResumeID(t *testing.T) {
 	})
 	if err := s.ensureThread("selected"); err == nil || s.CurrentSessionID() == "unexpected" {
 		t.Fatal("accepted a different thread")
+	}
+}
+
+func TestAppServerSession_PromptReloadOnResume(t *testing.T) {
+	dir := t.TempDir()
+	project := newProjectPrompts(dir, "demo", "", "first rule")
+	resume := func(p *projectPrompts, thread string) *appServerSession {
+		s := newTransportTestSession(t)
+		s.threadID.Store(thread)
+		s.currentTurn = "" // Resume between turns, not an active steer.
+		s.promptDelivery.project = p
+		return s
+	}
+	send := func(s *appServerSession, want string, reject bool, beforeACK func()) {
+		t.Helper()
+		input := make(chan string, 1)
+		s.stdin = transportTestWriter(func(b []byte) (int, error) {
+			var req struct {
+				ID     int64
+				Params struct{ Input []struct{ Text string } }
+			}
+			if err := json.Unmarshal(b, &req); err != nil {
+				return 0, err
+			}
+			input <- req.Params.Input[0].Text
+			if beforeACK != nil {
+				beforeACK()
+			}
+			resp := rpcResponseEnvelope{ID: req.ID, Result: json.RawMessage(`{"turn":{"id":"turn-1"}}`)}
+			if reject {
+				resp.Error = &rpcError{Message: "turn rejected"}
+			}
+			s.handleResponse(resp)
+			return len(b), nil
+		})
+		if err := s.Send("hello", "", nil, nil); (err != nil) != reject {
+			t.Fatalf("Send returned %v, reject = %t", err, reject)
+		}
+		got := <-input
+		if !reject {
+			s.completeTurn()
+		}
+		if (want == "" && got != "hello") || !strings.Contains(got, want) || !strings.HasSuffix(got, "hello") {
+			t.Fatalf("input = %q, expected rule %q", got, want)
+		}
+	}
+	s := resume(project, "thread-1")
+	send(s, "first rule", true, nil)
+	send(s, "first rule", false, func() { project.update("", "second rule") })
+	send(s, "second rule", false, nil)
+	send(s, "", false, nil)
+	restarted := newProjectPrompts(dir, "demo", "", "second rule")
+	s = resume(restarted, "thread-1")
+	send(s, "", false, nil)
+	send(resume(restarted, "thread-2"), "second rule", false, nil)
+	send(resume(newProjectPrompts(dir, "other", "", "second rule"), "thread-1"), "second rule", false, nil)
+	restarted.update("", "")
+	send(s, "instructions have been removed", false, nil)
+	send(s, "", false, nil)
+}
+
+func TestAppServerSession_SeparatesCommentaryFromFinal(t *testing.T) {
+	s := newTransportTestSession(t)
+	s.handleItemCompleted(map[string]any{"type": "agentMessage", "phase": "commentary", "text": "Checking logs."})
+	s.handleItemCompleted(map[string]any{"type": "agentMessage", "phase": "final_answer", "text": "Result."})
+	s.completeTurn()
+	for _, want := range []core.Event{{Type: core.EventCommentary, Content: "Checking logs."}, {Type: core.EventText, Content: "Result."}, {Type: core.EventResult}} {
+		select {
+		case got := <-s.events:
+			if got.Type != want.Type || got.Content != want.Content {
+				t.Fatalf("event = %+v, want %+v", got, want)
+			}
+		default:
+			t.Fatal("missing event", want.Type)
+		}
 	}
 }

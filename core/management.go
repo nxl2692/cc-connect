@@ -271,6 +271,8 @@ func (m *ManagementServer) buildHandler(mux *http.ServeMux) http.Handler {
 
 	// System
 	mux.HandleFunc(prefix+"/status", m.wrap(m.handleStatus))
+	mux.HandleFunc(prefix+"/usage", m.wrap(m.handleUsage(false)))
+	mux.HandleFunc(prefix+"/usage/live", m.wrap(m.handleUsage(true)))
 	mux.HandleFunc(prefix+"/restart", m.wrap(m.handleRestart))
 	mux.HandleFunc(prefix+"/reload", m.wrap(m.handleReload))
 	mux.HandleFunc(prefix+"/config", m.wrap(m.handleConfig))
@@ -491,6 +493,7 @@ func (m *ManagementServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 		"version":             CurrentVersion,
 		"uptime_seconds":      int(time.Since(m.startedAt).Seconds()),
 		"connected_platforms": platforms,
+		"read_only_progress":  m.token != "",
 		"projects_count":      len(m.engines),
 		"bridge_adapters":     adapters,
 		"degraded_platforms":  degradedEntries,
@@ -706,6 +709,8 @@ func (m *ManagementServer) handleProjectRoutes(w http.ResponseWriter, r *http.Re
 		m.handleProjectDetail(w, r, projName, engine)
 	case "sessions":
 		m.handleProjectSessions(w, r, projName, engine, rest)
+	case "progress":
+		m.handleProjectProgress(w, r, engine)
 	case "send":
 		m.handleProjectSend(w, r, engine)
 	case "providers":

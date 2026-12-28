@@ -106,6 +106,29 @@ type FileAttachment struct {
 	FileName string // original filename
 }
 
+// requestSummary is display metadata; attachment bytes stay out of progress views.
+func requestSummary(content string, images []ImageAttachment, files []FileAttachment) string {
+	parts := []string{}
+	if strings.TrimSpace(content) != "" {
+		parts = append(parts, content)
+	}
+	for _, image := range images {
+		name := image.FileName
+		if name == "" {
+			name = image.MimeType
+		}
+		parts = append(parts, name)
+	}
+	for _, file := range files {
+		name := file.FileName
+		if name == "" {
+			name = file.MimeType
+		}
+		parts = append(parts, name)
+	}
+	return strings.Join(parts, "\n")
+}
+
 // SaveFilesToDisk saves file attachments to disk and returns the list of
 // absolute file paths. Agents can reference these paths in their prompts so
 // the CLI can read them with built-in tools.
@@ -432,7 +455,7 @@ type Message struct {
 	Audio        *AudioAttachment    // voice message (if any)
 	Location     *LocationAttachment // geographical location (if any)
 	ExtraContent string              // platform-enriched content (e.g. location text, reply quote) prepended for the agent
-	OnAccepted   func()              // called once when the engine accepts this message for an agent turn
+	OnAccepted   func()              // called once when the engine accepts a turn or handles a queue button
 	ChannelKey   string              // platform-provided channel identifier for workspace binding (optional)
 	// LegacyChannelKey is the platform-provided channel identifier used by an
 	// older workspace-binding scope. When both keys are set, multi-workspace
@@ -482,6 +505,9 @@ type Message struct {
 	retryResend             bool                     // Set by cmdRetry on the resend after a successful revert.
 	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
 	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
+	// QueueChoiceID identifies a platform button click, never ordinary user text.
+	QueueChoiceID string           `json:"-"`
+	QueueCard     *QueueCardUpdate `json:"-"`
 	// CardAnswerRendered is set by platforms whose card/button callback both
 	// forwards the answer and replaces the original card with the rendered
 	// result in the callback response (e.g. Feishu askq: option clicks and
@@ -505,6 +531,7 @@ const (
 	EventError             EventType = "error"              // error occurred
 	EventPermissionRequest EventType = "permission_request" // agent requests permission via stdio protocol
 	EventUserInputRequest  EventType = "user_input_request" // non-blocking question; answer is a user message
+	EventCommentary        EventType = "commentary"         // explicitly public mid-turn narration, never reasoning or a final answer
 	EventThinking          EventType = "thinking"           // thinking/processing status
 	EventModelSwitch       EventType = "model_switch"       // agent CLI moved the turn to another model on its own (see ModelSwitch)
 	EventGoal              EventType = "goal"               // native persisted goal changed
@@ -578,7 +605,7 @@ type Event struct {
 	ToolExitCode             *int           // optional exit code for EventToolResult
 	ToolSuccess              *bool          // optional success flag for EventToolResult
 	SessionID                string         // agent-managed session ID for conversation continuity
-	RequestID                string         // unique request ID for EventPermissionRequest
+	RequestID                string         // permission request ID or tool item ID (when available)
 	Questions                []UserQuestion // populated when ToolName == "AskUserQuestion"
 	Done                     bool
 	ResultStatus             ResultStatus // terminal evidence; absent is unknown, not success

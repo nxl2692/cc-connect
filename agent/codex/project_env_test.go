@@ -16,7 +16,7 @@ func TestNew_ParsesProjectEnvFromOpts(t *testing.T) {
 	// to be installed on the test runner.
 	opts := map[string]any{
 		"work_dir": t.TempDir(),
-		"cmd": "go",
+		"cmd":      "go",
 		"env": map[string]string{
 			"HTTPS_PROXY": "http://127.0.0.1:10808",
 			"HTTP_PROXY":  "http://127.0.0.1:10808",
@@ -50,7 +50,7 @@ func TestNew_ParsesProjectEnvFromOpts(t *testing.T) {
 func TestNew_ParsesProjectEnvFromMapStringAny(t *testing.T) {
 	opts := map[string]any{
 		"work_dir": t.TempDir(),
-		"cmd": "go",
+		"cmd":      "go",
 		"env": map[string]any{
 			"OPENAI_BASE_URL": "https://api.example.com/v1",
 			"CUSTOM_FLAG":     "yes",
@@ -80,7 +80,7 @@ func TestNew_ParsesProjectEnvFromMapStringAny(t *testing.T) {
 func TestNew_NoEnvOpts(t *testing.T) {
 	opts := map[string]any{
 		"work_dir": t.TempDir(),
-		"cmd": "go",
+		"cmd":      "go",
 	}
 
 	a, err := New(opts)
@@ -110,14 +110,8 @@ func TestNew_ParsesProjectPromptsFromOpts(t *testing.T) {
 		t.Fatalf("New() error: %v", err)
 	}
 
-	agent := a.(*Agent)
-	agent.mu.RLock()
-	defer agent.mu.RUnlock()
-
-	if agent.systemPrompt != "You are Linear Reporter." {
-		t.Fatalf("systemPrompt = %q", agent.systemPrompt)
-	}
-	if agent.appendPrompt != "Always use linear-bug-intake." {
-		t.Fatalf("appendPrompt = %q", agent.appendPrompt)
+	got := a.(*Agent).prompts.snapshot().text
+	if want := buildCodexPromptPreamble("You are Linear Reporter.", "Always use linear-bug-intake."); got != want {
+		t.Fatalf("prompt = %q, want %q", got, want)
 	}
 }

@@ -51,11 +51,10 @@ type Agent struct {
 	appServerURL           string
 	permissionProfile      string
 	codexHome              string
-	systemPrompt           string
+	prompts                *projectPrompts
 	goalAutoContinue       bool
 	goalContinuationPrompt string
 	goalContinuationLimit  int
-	appendPrompt           string
 	cmd                    string   // explicit CLI command; empty enables discovery
 	cliExtraArgs           []string // extra args parsed from cmd after the binary
 	providers              []core.ProviderConfig
@@ -85,8 +84,14 @@ func New(opts map[string]any) (core.Agent, error) {
 	backend, _ := opts["backend"].(string)
 	appServerURL, _ := opts["app_server_url"].(string)
 	codexHome, _ := opts["codex_home"].(string)
-	systemPrompt, _ := opts["system_prompt"].(string)
-	appendPrompt, _ := opts["append_system_prompt"].(string)
+	prompts, _ := opts["projectPrompts"].(*projectPrompts)
+	if prompts == nil {
+		dataDir, _ := opts["cc_data_dir"].(string)
+		project, _ := opts["cc_project"].(string)
+		system, _ := opts["system_prompt"].(string)
+		extra, _ := opts["append_system_prompt"].(string)
+		prompts = newProjectPrompts(dataDir, project, system, extra)
+	}
 	goalAutoContinue, _ := opts["goal_auto_continue"].(bool)
 	goalContinuationPrompt, _ := opts["goal_continuation_prompt"].(string)
 	// Zero means unlimited; a positive value enables an explicit safety cap.
@@ -160,8 +165,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		appServerURL:            appServerURL,
 		permissionProfile:       permissionProfile,
 		codexHome:               strings.TrimSpace(codexHome),
-		systemPrompt:            strings.TrimSpace(systemPrompt),
-		appendPrompt:            strings.TrimSpace(appendPrompt),
+		prompts:                 prompts,
 		requestUserInputTimeout: requestUserInputTimeout,
 		cmd:                     cmd,
 		cliExtraArgs:            cliExtraArgs,
@@ -767,6 +771,12 @@ func (a *Agent) SetSessionEnv(env []string) {
 	a.sessionEnv = env
 }
 
+func (a *Agent) SupportsTurnSteering() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.backend == "app_server"
+}
+
 // StartSession starts or resumes a session using the configured backend and permissions.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	return a.startSession(ctx, sessionID, "")
@@ -786,13 +796,10 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 	a.mu.Lock()
 	mode := a.mode
 	model := a.resolvedModelLocked()
-	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 	backend := a.backend
 	appServerURL := a.appServerURL
 	permissionProfile := a.permissionProfile
 	codexHome := a.codexHome
-	systemPrompt := a.systemPrompt
-	appendPrompt := a.appendPrompt
 	goalAutoContinue, goalPrompt, goalLimit := a.goalAutoContinue, a.goalContinuationPrompt, a.goalContinuationLimit
 	requestUserInputTimeout := a.requestUserInputTimeout
 	workspaceDependencies := a.workspaceDependencies
@@ -815,6 +822,7 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 	if modelOverride != "" {
 		model = modelOverride
 	}
+	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 	provName, provAPIKey, provWireAPI, provHeaders := a.activeProviderCodexConfig()
 	a.mu.Unlock()
 
@@ -839,13 +847,13 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 	}
 
 	if backend == "app_server" {
-		return newAppServerSession(ctx, cliBin, cliExtraArgs, appServerURL, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, extraEnv, codexHome, systemPrompt, appendPrompt, permissionProfile, requestUserInputTimeout, workspaceDependencies)
+		return newAppServerSession(ctx, cliBin, cliExtraArgs, appServerURL, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, extraEnv, codexHome, a.prompts, permissionProfile, requestUserInputTimeout, workspaceDependencies)
 	}
 	if codexHome != "" {
 		extraEnv = append(extraEnv, "CODEX_HOME="+codexHome)
 	}
 
-	return newCodexSession(ctx, cliBin, cliExtraArgs, workDir, model, reasoningEffort, mode, sessionID, baseURL, extraEnv, provName, systemPrompt, appendPrompt, goalContinuationOptions{Enabled: goalAutoContinue, Prompt: goalPrompt, Limit: goalLimit})
+	return newCodexSession(ctx, cliBin, cliExtraArgs, workDir, model, reasoningEffort, mode, sessionID, baseURL, extraEnv, provName, a.prompts, goalContinuationOptions{Enabled: goalAutoContinue, Prompt: goalPrompt, Limit: goalLimit})
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
@@ -892,14 +900,19 @@ func (a *Agent) GetMode() string {
 	return a.mode
 }
 
+func (a *Agent) ReloadProjectPrompts(system, extra string) {
+	a.prompts.update(system, extra)
+}
+
 // WorkspaceAgentOptions preserves backend and permission settings for derived workspaces.
 func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 
 	opts := map[string]any{
-		"mode":    a.mode,
-		"backend": a.backend,
+		"mode":           a.mode,
+		"backend":        a.backend,
+		"projectPrompts": a.prompts,
 	}
 	if a.cmd != "" {
 		opts["cmd"] = append([]string{a.cmd}, a.cliExtraArgs...)

@@ -59,7 +59,10 @@ type wsMixedBlock struct {
 
 type wsQuoteBlock struct {
 	MsgType string `json:"msgtype"`
-	Text    *struct {
+	// Not present in the official QuoteContent schema. Preserve it when a
+	// compatible/private deployment supplies the original message timestamp.
+	CreateTime int64 `json:"create_time,omitempty"`
+	Text       *struct {
 		Content string `json:"content"`
 	} `json:"text,omitempty"`
 	Voice *struct {
@@ -400,21 +403,26 @@ func downloadWeComWSMedia(ctx context.Context, urlStr, aesKey string) (data []by
 // deliverWSMediaInbound downloads media and forwards one core.Message. Quoted media
 // is downloaded first so attachment order mirrors the quoted-context prompt.
 func (p *WSPlatform) deliverWSMediaInbound(body *wsMsgCallbackBody, sessionKey, chatName string, rctx wsReplyContext, current, quoted wsInboundParts, fromVoice bool) {
-	p.deliverWSMediaInboundWithAdmission(body, sessionKey, chatName, rctx, current, quoted, fromVoice, nil)
+	msg, failed := p.prepareWSMediaInbound(body, sessionKey, chatName, rctx, current, quoted, fromVoice)
+	if msg != nil && !failed {
+		p.handler(p, msg)
+	}
 }
 
-func (p *WSPlatform) deliverWSMediaInboundWithAdmission(body *wsMsgCallbackBody, sessionKey, chatName string, rctx wsReplyContext, current, quoted wsInboundParts, fromVoice bool, admission *core.InboundAdmission) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+func (p *WSPlatform) prepareWSMediaInbound(body *wsMsgCallbackBody, sessionKey, chatName string, rctx wsReplyContext, current, quoted wsInboundParts, fromVoice bool) (*core.Message, bool) {
+	ctx, cancel := context.WithTimeout(p.inboundContext(), 3*time.Minute)
 	defer cancel()
 
 	var images []core.ImageAttachment
 	var fileAtts []core.FileAttachment
+	failed := false
 
-	downloadImages := func(refs []wsMediaRef) {
+	downloadImages := func(refs []wsMediaRef, required bool) {
 		for _, im := range refs {
 			buf, fn, err := downloadWeComWSMedia(ctx, im.URL, im.Aeskey)
 			if err != nil {
 				slog.Error("wecom-ws: download image failed", "error", err)
+				failed = failed || required
 				continue
 			}
 			base := filepath.Base(strings.TrimSpace(fn))
@@ -433,11 +441,12 @@ func (p *WSPlatform) deliverWSMediaInboundWithAdmission(body *wsMsgCallbackBody,
 		}
 	}
 
-	downloadFiles := func(parts *wsInboundParts) {
+	downloadFiles := func(parts *wsInboundParts, required bool) {
 		for _, f := range parts.files {
 			buf, fn, err := downloadWeComWSMedia(ctx, f.URL, f.Aeskey)
 			if err != nil {
 				slog.Error("wecom-ws: download file failed", "error", err)
+				failed = failed || required
 				continue
 			}
 			base, mt := inboundFileMetadata(fn, buf)
@@ -447,24 +456,23 @@ func (p *WSPlatform) deliverWSMediaInboundWithAdmission(body *wsMsgCallbackBody,
 		}
 	}
 
-	downloadImages(quoted.images)
-	downloadImages(current.images)
-	downloadFiles(&quoted)
-	downloadFiles(&current)
+	// A missing historical attachment retains its quote marker. Only a
+	// failure to receive a new attachment should block this message.
+	downloadImages(quoted.images, false)
+	downloadImages(current.images, true)
+	downloadFiles(&quoted, false)
+	downloadFiles(&current, true)
 
 	content := strings.Join(current.content, "\n")
 	content = stripWeComAtMentions(content, p.botID, body.AibotID)
-	quotedContent := formatWSQuotedContent(quoted)
+	quotedContent := formatWSInboundContext(body, quoted)
 
-	if content == "" && quotedContent == "" && len(images) == 0 && len(fileAtts) == 0 {
+	if !failed && content == "" && len(quoted.content) == 0 && len(images) == 0 && len(fileAtts) == 0 {
 		slog.Warn("wecom-ws: media inbound empty after downloads", "msg_id", body.MsgID)
-		if admission != nil {
-			_ = p.strictEngine.CancelInbound(admission)
-		}
-		return
+		return nil, false
 	}
 
-	dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
+	return &core.Message{
 		SessionKey: sessionKey, Platform: "wecom",
 		MessageID:     body.MsgID,
 		QuotedContent: strings.Join(quoted.content, "\n"),
@@ -475,5 +483,5 @@ func (p *WSPlatform) deliverWSMediaInboundWithAdmission(body *wsMsgCallbackBody,
 		Images:       images,
 		Files:        fileAtts,
 		ReplyCtx:     rctx, FromVoice: fromVoice,
-	}, admission, body.CreateTime, rctx.chatID)
+	}, failed
 }

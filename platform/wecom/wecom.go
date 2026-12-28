@@ -72,11 +72,17 @@ type tokenCache struct {
 	expiresAt time.Time
 }
 
+type wecomAPI struct {
+	corpID     string
+	corpSecret string
+	apiBaseURL string
+	apiClient  *http.Client
+	tokenCache tokenCache
+}
+
 type Platform struct {
-	corpID         string
-	corpSecret     string
+	wecomAPI
 	agentID        string
-	apiBaseURL     string
 	allowFrom      string
 	strictInbound  bool
 	strictEngine   *core.Engine
@@ -87,8 +93,6 @@ type Platform struct {
 	enableMarkdown bool
 	server         *http.Server
 	handler        core.MessageHandler
-	apiClient      *http.Client // HTTP client for outbound API calls (may use proxy)
-	tokenCache     tokenCache
 	dedup          msgDedup
 	userNameCache  sync.Map // userID -> display name
 	quota          *outboundQuota
@@ -200,10 +204,13 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 
 	return &Platform{
-		corpID:         corpID,
-		corpSecret:     corpSecret,
+		wecomAPI: wecomAPI{
+			corpID:     corpID,
+			corpSecret: corpSecret,
+			apiBaseURL: apiBaseURL,
+			apiClient:  apiClient,
+		},
 		agentID:        agentID,
-		apiBaseURL:     apiBaseURL,
 		allowFrom:      allowFrom,
 		strictInbound:  strictInbound,
 		token:          callbackToken,
@@ -211,7 +218,6 @@ func New(opts map[string]any) (core.Platform, error) {
 		port:           port,
 		callbackPath:   path,
 		enableMarkdown: enableMarkdown,
-		apiClient:      apiClient,
 		quota:          quota,
 	}, nil
 }
@@ -221,7 +227,7 @@ func (p *Platform) Name() string { return "wecom" }
 func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
 func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
 
-func (p *Platform) wecomAPIURL(path string, query url.Values) string {
+func (p *wecomAPI) wecomAPIURL(path string, query url.Values) string {
 	base := strings.TrimRight(strings.TrimSpace(p.apiBaseURL), "/")
 	if base == "" {
 		base = defaultAPIBaseURL
@@ -570,7 +576,7 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 	}
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
-	accessToken, err := p.getAccessTokenContext(ctx)
+	accessToken, err := p.getAccessToken(ctx)
 	if err != nil {
 		return fmt.Errorf("wecom: send image: %w", err)
 	}
@@ -598,7 +604,7 @@ func (p *Platform) sendMessage(ctx context.Context, userID, msgType string, data
 	}
 	attempted := false
 	defer func() { permit.finish(attempted) }()
-	accessToken, err := p.getAccessTokenContext(ctx)
+	accessToken, err := p.getAccessToken(ctx)
 	if err != nil {
 		return err
 	}
@@ -726,11 +732,7 @@ func (p *Platform) sendCardInternal(ctx context.Context, rctx any, card *core.Ca
 	return p.sendMessage(ctx, rc.userID, "template_card", cardPayload)
 }
 
-func (p *Platform) getAccessToken() (string, error) {
-	return p.getAccessTokenContext(context.Background())
-}
-
-func (p *Platform) getAccessTokenContext(ctx context.Context) (string, error) {
+func (p *wecomAPI) getAccessToken(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -741,32 +743,22 @@ func (p *Platform) getAccessTokenContext(ctx context.Context) (string, error) {
 		return p.tokenCache.token, nil
 	}
 
-	apiURL := p.wecomAPIURL("/cgi-bin/gettoken", url.Values{
-		"corpid":     []string{p.corpID},
-		"corpsecret": []string{p.corpSecret},
-	})
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("wecom: token request: %w", err)
-	}
-	resp, err := p.apiClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("wecom: request access_token: %w", withoutRequestURL(err))
-	}
-	defer resp.Body.Close()
-
 	var result struct {
-		ErrCode     int    `json:"errcode"`
-		ErrMsg      string `json:"errmsg"`
+		wecomAPIStatus
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("wecom: decode token response: %w", err)
+	if err := p.requestJSON(ctx, "/cgi-bin/gettoken", url.Values{
+		"corpid":     {p.corpID},
+		"corpsecret": {p.corpSecret},
+	}, nil, &result); err != nil {
+		return "", err
 	}
-	if result.ErrCode != 0 {
-		return "", fmt.Errorf("wecom: get token failed: %d %s", result.ErrCode, result.ErrMsg)
+	if err := result.err(); err != nil {
+		return "", fmt.Errorf("wecom: get access_token: %w", err)
+	}
+	if result.AccessToken == "" {
+		return "", fmt.Errorf("wecom: empty access_token")
 	}
 
 	// Compute the cache window from expires_in with a 60-second safety
@@ -882,37 +874,24 @@ func pkcs7Unpad(data []byte) []byte {
 	return data[:len(data)-pad]
 }
 
-// downloadMedia fetches a temporary media file from WeChat Work by media_id.
 func (p *Platform) resolveUserName(userID string) string {
 	if cached, ok := p.userNameCache.Load(userID); ok {
 		return cached.(string)
 	}
-	accessToken, err := p.getAccessToken()
+	ctx := context.Background()
+	accessToken, err := p.getAccessToken(ctx)
 	if err != nil {
 		slog.Debug("wecom: resolve user name: get token failed", "error", err)
 		return userID
 	}
-	apiURL := p.wecomAPIURL("/cgi-bin/user/get", url.Values{
-		"access_token": []string{accessToken},
-		"userid":       []string{userID},
-	})
-	resp, err := p.apiClient.Get(apiURL)
+	name, err := p.memberName(ctx, accessToken, userID)
 	if err != nil {
 		slog.Debug("wecom: resolve user name failed", "user", userID, "error", err)
 		return userID
 	}
-	defer resp.Body.Close()
-	var result struct {
-		ErrCode int    `json:"errcode"`
-		Name    string `json:"name"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result.ErrCode != 0 {
-		slog.Debug("wecom: resolve user name: api error", "user", userID, "errcode", result.ErrCode)
-		return userID
-	}
-	if result.Name != "" {
-		p.userNameCache.Store(userID, result.Name)
-		return result.Name
+	if name != "" {
+		p.userNameCache.Store(userID, name)
+		return name
 	}
 	return userID
 }
@@ -960,8 +939,9 @@ func wecomInboundFileMagicMime(data []byte) string {
 	return ""
 }
 
+// downloadMedia fetches a temporary media file from WeChat Work by media_id.
 func (p *Platform) downloadMedia(mediaID string) ([]byte, error) {
-	accessToken, err := p.getAccessToken()
+	accessToken, err := p.getAccessToken(context.Background())
 	if err != nil {
 		return nil, fmt.Errorf("get token: %w", err)
 	}

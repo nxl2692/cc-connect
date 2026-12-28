@@ -4116,3 +4116,610 @@ func TestCUJ_C9_ProjectPermissionReview(t *testing.T) {
 		waitForReply(t, p, "second decision: deny")
 	})
 }
+
+// CUJ: the management dashboard counts real people during slow startup, a
+// shared-chat queue, and completion. Several requests by one person count once.
+func TestCUJ_I1_LiveUsageAcrossStartupQueueAndCompletion(t *testing.T) {
+	env := newReceiptAckEnv(t, nil)
+	srv := usageTestServer(t, env.engine)
+	send := func(id, user, content string, timestamp int64) {
+		env.engine.ReceiveMessage(env.plat, &Message{
+			SessionKey: "test:shared-chat", Platform: "test", UserID: user, UserName: user,
+			MessageID: id, Content: content, ReplyCtx: id, UserMessageTimeMs: timestamp,
+		})
+	}
+	assertCounts := func(using, recent, processing, queued int) {
+		t.Helper()
+		env.waitFor("live usage counts", 3*time.Second, func() bool {
+			snapshot := usageTestRead(t, srv.URL)
+			// This chat has one running request and at most one queued request per sender.
+			return snapshot.UsingUsers == using && snapshot.RecentUsers == recent &&
+				snapshot.RunningUsers == processing && snapshot.QueuedUsers == queued &&
+				snapshot.ProcessingSessions == processing && snapshot.QueuedMessages == queued
+		})
+	}
+	// User action 1: Alice starts a request while external agent startup waits.
+	send("a1", "alice", "private first request", 1000)
+	env.awaitStartup()
+	assertCounts(1, 1, 1, 0)
+	close(env.startup.release)
+	env.awaitSendCount(1)
+	// User action 2: Bob sends a request to the same chat and enters its queue.
+	send("b1", "bob", "private second request", 2000)
+	assertCounts(2, 2, 1, 1)
+	// User action 3: Alice sends another request; the person count stays two.
+	send("a2", "alice", "private third request", 3000)
+	assertCounts(2, 2, 1, 2)
+	env.startup.session.events <- Event{Type: EventResult, Content: "first answer", Done: true}
+	env.awaitVisible("first answer")
+	env.awaitSendCount(2)
+	assertCounts(2, 2, 1, 1)
+	env.startup.session.events <- Event{Type: EventResult, Content: "second answer", Done: true}
+	env.awaitVisible("second answer")
+	env.awaitSendCount(3)
+	assertCounts(1, 2, 1, 0)
+	env.startup.session.events <- Event{Type: EventResult, Content: "third answer", Done: true}
+	env.awaitVisible("third answer")
+	assertCounts(0, 2, 0, 0)
+}
+
+// CUJ: submit two follow-ups, choose queue/steer, check status, then reply to an
+// old prompt after completion. No choice may start a duplicate or steer a later turn.
+func TestCUJ_A11_BusyQueueChoicesAndStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		outcome           TurnSteerOutcome
+		finishDuringSteer bool
+		starting          bool
+		attachments       bool
+	}{
+		{"accepted", TurnSteerAccepted, false, false, false},
+		{"rejected", TurnSteerRejected, false, false, false},
+		{"uncertain", TurnSteerUnknown, false, false, false},
+		{"original_finished", TurnSteerAccepted, true, false, false},
+		{"starting", TurnSteerAccepted, false, true, false},
+		{"attachments", TurnSteerAccepted, false, false, true},
+		{"dynamic_mentions", TurnSteerAccepted, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &queueChoicePlatform{quotedQuestionPlatform{stubPlatformEngine: stubPlatformEngine{n: "quoted"}}}
+			s := &queueChoiceSession{asyncInputSession: asyncInputSession{events: make(chan Event, 16)}, outcome: tc.outcome}
+			if tc.finishDuringSteer {
+				s.entered, s.release = make(chan struct{}, 1), make(chan struct{})
+			}
+			if tc.starting {
+				s.sendStarted, s.startTurn = make(chan struct{}), make(chan struct{})
+				t.Cleanup(func() {
+					select {
+					case <-s.startTurn:
+					default:
+						close(s.startTurn)
+					}
+				})
+			}
+			e := NewEngine("choices", &controllableAgent{nextSession: s}, []Platform{p}, t.TempDir()+"/sessions.json", LangChinese)
+			e.SetBusyMessageMode("ask")
+			t.Cleanup(func() { _ = e.Stop() })
+			const key = "quoted:chat:alice"
+			keepReply, steerReply := "1", "2"
+			if tc.name == "dynamic_mentions" {
+				keepReply = "@Frank.Niu-牛浠龙的机器人 1"
+				steerReply = "＠另一个名字的机器人 2（补充引导）"
+			}
+			seq := 0
+			send := func(user, content, quote string) {
+				seq++
+				msg := &Message{SessionKey: key, Platform: p.Name(), UserID: user, Content: content, MessageID: fmt.Sprint(seq), QuotedContent: quote, ReplyCtx: "group", UserMessageTimeMs: int64(seq) * 1000}
+				if tc.attachments && content == "supplement request" {
+					msg.Files = []FileAttachment{{FileName: "trace.har", MimeType: "application/json", Data: []byte("HAR data")}}
+					msg.Images = []ImageAttachment{{FileName: "screenshot.png", MimeType: "image/png", Data: []byte("image data")}}
+				}
+				if quote != "" {
+					msg.ExtraContent = "[Platform message metadata]:\nquoted_message_sent_at: unavailable\n\n[Quoted message]:\n" + quote + "\n\n"
+				}
+				e.ReceiveMessage(p, msg)
+			}
+			visible := func(want string) {
+				t.Helper()
+				waitAsyncInput(t, func() bool { return strings.Contains(strings.Join(p.getSent(), "\n"), want) })
+			}
+			awaitSends := func(count int) {
+				t.Helper()
+				waitAsyncInput(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.sent) == count })
+			}
+			finish := func(result string) {
+				t.Helper()
+				s.mu.Lock()
+				s.active = false
+				s.mu.Unlock()
+				s.events <- Event{Type: EventResult, Content: result, Done: true}
+				visible(result)
+			}
+			prompt := func(number int) string {
+				t.Helper()
+				var result string
+				waitAsyncInput(t, func() bool {
+					n := 0
+					for _, text := range p.getSent() {
+						if quotedQueueChoiceID(text) != "" && strings.Contains(text, "1．保持排队") {
+							n++
+							if n == number {
+								result = text
+								return true
+							}
+						}
+					}
+					return false
+				})
+				return result
+			}
+
+			send("alice", "initial task", "")
+			if tc.starting {
+				select {
+				case <-s.sendStarted:
+				case <-time.After(3 * time.Second):
+					t.Fatal("startup did not begin")
+				}
+			} else {
+				awaitSends(1)
+			}
+			send("alice", "supplement request", "quoted alert context")
+			first := prompt(1)
+			if !strings.Contains(first, "supplement request") || strings.Contains(first, "quoted alert context") || strings.Contains(first, "quoted_message_sent_at") {
+				t.Fatalf("queue prompt must summarize the user request: %q", first)
+			}
+			send("alice", "independent next request", "")
+			second := prompt(2)
+			send("alice", "/status", "")
+			visible("执行中：1 · 排队中：2")
+			visible("默认排队，可选择引导")
+			// A different sender cannot select even in a shared session.
+			send("bob", "2", first)
+			visible(e.i18n.T(MsgQueueChoiceOwner))
+			send("alice", keepReply, first)
+			visible(e.i18n.T(MsgQueueChoiceKeep))
+
+			if tc.finishDuringSteer {
+				done := make(chan struct{})
+				go func() { send("alice", "2", first); close(done) }()
+				select {
+				case <-s.entered:
+				case <-time.After(3 * time.Second):
+					t.Fatal("steer did not start")
+				}
+				s.mu.Lock()
+				s.active = false
+				s.mu.Unlock()
+				s.events <- Event{Type: EventResult, Content: "initial complete", Done: true}
+				close(s.release)
+				visible("initial complete")
+				awaitSends(2)
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("steer did not finish")
+				}
+				visible(e.i18n.T(MsgQueueChoiceRejected))
+				finish("next complete")
+				awaitSends(3) // rejection restores the original request, even with its older timestamp
+				finish("supplement independently complete")
+			} else {
+				if tc.starting {
+					done := make(chan struct{})
+					go func() { send("alice", "2", first); close(done) }()
+					visible(e.i18n.T(MsgQueueChoiceSending))
+					close(s.startTurn)
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+						t.Fatal("startup supplement did not finish")
+					}
+					awaitSends(1)
+				} else {
+					send("alice", steerReply, first)
+				}
+				switch tc.outcome {
+				case TurnSteerAccepted:
+					visible(e.i18n.T(MsgQueueChoiceSteered))
+					send("alice", "2", first) // accepted input is idempotent
+					s.mu.Lock()
+					if len(s.steered) != 1 || !strings.Contains(s.steered[0], "quoted alert context") || strings.Contains(s.steered[0], "[QUEUE-") {
+						t.Errorf("invalid steering: %v", s.steered)
+					}
+					if tc.attachments && (len(s.steeredFiles) != 1 || string(s.steeredFiles[0].Data) != "HAR data" || len(s.steeredImages) != 1 || string(s.steeredImages[0].Data) != "image data") {
+						t.Error("attachment choice delivered text without its file/image bytes")
+					}
+					s.mu.Unlock()
+					send("alice", "/status", "")
+					visible("执行中：1 · 排队中：1")
+					finish("initial complete")
+					awaitSends(2)
+					finish("next complete")
+				case TurnSteerRejected:
+					visible(e.i18n.T(MsgQueueChoiceRejected))
+					finish("initial complete")
+					awaitSends(2)
+					finish("supplement independently complete")
+					awaitSends(3)
+					finish("next complete")
+				case TurnSteerUnknown:
+					visible(e.i18n.T(MsgQueueChoiceUnknown))
+					finish("initial complete")
+					awaitSends(2)
+					finish("next complete")
+					waitAsyncInput(t, func() bool { return !e.sessions.GetOrCreateActive(key).Busy() })
+					send("alice", "/status", "")
+					visible("执行中：0 · 排队中：1")
+					visible("送达待确认，暂停执行")
+					send("alice", "2", first) // cannot send uncertain input a second time
+					send("alice", "1", first) // explicit recovery also wakes an idle queue
+					awaitSends(3)
+					finish("supplement independently complete")
+				}
+			}
+			waitAsyncInput(t, func() bool { return !e.sessions.GetOrCreateActive(key).Busy() })
+			send("alice", "2", second) // old choice cannot start work in an idle session
+			visible(e.i18n.T(MsgQueueChoiceStarted))
+			send("alice", "/status", "")
+			visible("执行中：0 · 排队中：0")
+			s.mu.Lock()
+			for _, text := range s.sent {
+				if strings.Contains(text, "[QUEUE-") {
+					t.Errorf("choice leaked to agent: %q", text)
+				}
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+type cujQueueCards struct {
+	queueChoicePlatform
+	id   string
+	card *Card
+}
+
+func (p *cujQueueCards) ReplyQueueChoice(_ context.Context, _ any, id string, card *Card) error {
+	if p.card != nil {
+		return errors.New("card rejected")
+	}
+	p.id, p.card = id, card
+	return nil
+}
+
+func TestCUJ_A11_QueueButtonsAndTextFallback(t *testing.T) {
+	p := &cujQueueCards{}
+	p.n = "quoted"
+	s := &queueChoiceSession{asyncInputSession: asyncInputSession{events: make(chan Event, 8)}, outcome: TurnSteerAccepted}
+	e := NewEngine("buttons", &controllableAgent{nextSession: s}, []Platform{p}, t.TempDir()+"/sessions.json", LangChinese)
+	e.SetBusyMessageMode("ask")
+	t.Cleanup(func() { _ = e.Stop() })
+	send := func(text, id string) {
+		e.ReceiveMessage(p, &Message{SessionKey: "quoted:chat:alice", Platform: p.Name(), UserID: "alice",
+			Content: text, QueueChoiceID: id, ReplyCtx: "group"})
+	}
+	send("initial", "")
+	waitAsyncInput(t, func() bool { return s.ActiveTurnID() != "" })
+	send("add details", "")
+	if p.id == "" || p.card == nil {
+		t.Fatal("no queue card")
+	}
+	if got := p.card.RenderText(); !strings.Contains(got, "add details") || !strings.Contains(got, "[保持排队]  [补充引导]") || strings.Contains(got, "回复 1") {
+		t.Fatalf("unexpected card %q", got)
+	}
+	var titles []string
+	click := &QueueCardUpdate{Deadline: time.Now().Add(5 * time.Second), Replace: func(_ context.Context, title string) error {
+		titles = append(titles, title)
+		return nil
+	}}
+	e.ReceiveMessage(p, &Message{SessionKey: "quoted:chat:alice", Platform: p.Name(), UserID: "alice", Content: "2", QueueChoiceID: p.id, QueueCard: click, ReplyCtx: "group"})
+	if len(titles) != 1 || titles[0] != e.i18n.T(MsgQueueCardSteered) {
+		t.Fatalf("expected a single in-place result, got %v", titles)
+	}
+	send("next", "") // the second card fails, so a quoted text option must appear
+	text := strings.Join(p.getSent(), "\n")
+	for _, extra := range []string{e.i18n.T(MsgQueueChoiceSending), e.i18n.T(MsgQueueChoiceSteered)} {
+		if strings.Contains(text, extra) {
+			t.Fatalf("card click also sent a separate confirmation: %q", text)
+		}
+	}
+	if strings.Count(text, "回复 1 或 2") != 1 {
+		t.Fatalf("unexpected fallback prompt: %q", text)
+	}
+	s.mu.Lock()
+	if len(s.steered) != 1 || !strings.Contains(s.steered[0], "add details") {
+		t.Errorf("button delivery: %v", s.steered)
+	}
+	s.mu.Unlock()
+	s.events <- Event{Type: EventResult, Content: "done", Done: true}
+	waitAsyncInput(t, func() bool { return s.ActiveTurnID() == "turn-2" })
+	send("2", p.id)
+	s.events <- Event{Type: EventResult, Content: "finished", Done: true}
+	waitAsyncInput(t, func() bool { return !e.sessions.GetOrCreateActive("quoted:chat:alice").Busy() })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.steered) != 1 || len(s.sent) != 2 || !strings.Contains(s.sent[1], "next") {
+		t.Fatalf("old card affected next task: %v %v", s.sent, s.steered)
+	}
+}
+
+// CUJ: submit work, open its live read-only progress, and queue two follow-ups.
+// Only canonical final answers reach IM; previews and tool events stay on web.
+func TestCUJ_I6_ReadOnlyProgressWithFinalOnlyDelivery(t *testing.T) {
+	p := &progressTestPlatform{cujStreamingPlatform: cujStreamingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
+	a := &receiptStartAgent{
+		session: &receiptAgentSession{queuingAgentSession: newQueuingSession("progress-session")},
+		entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	e := NewEngine("receipt", a, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetDisplayConfig(DisplayCfg{FinalOnly: true, Mode: "full", CardMode: "rich", ThinkingMessages: true, ToolMessages: true})
+	e.SetInstantReply(InstantReplyCfg{Enabled: true, Content: "instant confirmation"})
+	e.SetStreamPreviewCfg(StreamPreviewCfg{Enabled: true})
+	e.SetShowContextIndicator(false)
+	e.SetShowWorkdirIndicator(false)
+	e.SetReplyFooterEnabled(false)
+	env := &receiptAckEnv{cujEnv: &cujEnv{t: t, engine: e, plat: &p.stubPlatformEngine}, startup: a}
+	srv := usageTestServer(t, e)
+	send := func(id, user, text string) {
+		e.ReceiveMessage(p, &Message{SessionKey: "test:shared", Platform: "test", UserID: user, UserName: user, MessageID: id, ReplyCtx: id, Content: text})
+	}
+	selected := func() *ProgressSession { return progressTestRead(t, srv.URL, "").Selected }
+	awaitProgress := func(why string, check func(*ProgressSession) bool) {
+		t.Helper()
+		env.waitFor(why, 3*time.Second, func() bool { v := selected(); return v != nil && check(v) })
+	}
+	// Action 1: Alice starts a task and opens progress during slow startup.
+	send("first", "alice", "first task")
+	env.awaitStartup()
+	awaitProgress("startup visible without Bridge", func(v *ProgressSession) bool { return v.Status == "starting" && v.UserID == "alice" })
+	close(a.release)
+	env.awaitSendCount(1)
+	a.session.events <- Event{Type: EventThinking, Content: "private reasoning"}
+	a.session.events <- Event{Type: EventToolUse, ToolName: "shell", ToolInput: "inspect repository"}
+	a.session.events <- Event{Type: EventToolResult, ToolName: "shell", ToolResult: "inspection complete", ToolStatus: "success"}
+	a.session.events <- Event{Type: EventText, Content: "intermediate output"}
+	awaitProgress("live tool timeline and output", func(v *ProgressSession) bool {
+		return len(v.Events) == 3 && v.ToolCount == 1 && v.Preview == "intermediate output"
+	})
+	if got := p.getSent(); len(got) != 0 {
+		t.Fatalf("IM received progress before final: %v", got)
+	}
+	// Action 2: Bob submits a follow-up to the shared queue.
+	send("second", "bob", "second task")
+	env.awaitVisible(e.i18n.T(MsgMessageQueued))
+	queued := progressTestRead(t, srv.URL, "?user=bob&platform=test").Queue
+	if len(queued) != 1 || queued[0].Request != "second task" || queued[0].Position != 1 || queued[0].QueuedAt == nil {
+		t.Fatalf("queued follow-up not visible on web: %+v", queued)
+	}
+	a.session.events <- Event{Type: EventResult, Content: "first final", Done: true}
+	env.awaitVisible("first final")
+	env.awaitSendCount(2)
+	awaitProgress("queue changes owner and clears prior output", func(v *ProgressSession) bool {
+		return v.UserID == "bob" && v.Turn == 2 && v.Preview == "" && v.Result == "" && len(v.Events) == 0
+	})
+	if got := progressTestRead(t, srv.URL, "?user=bob&platform=test").Queue; len(got) != 0 {
+		t.Fatalf("started request remains in queue: %+v", got)
+	}
+	// Permission prompts remain actionable in IM, without flushing text.
+	a.session.events <- Event{Type: EventPermissionRequest, ToolName: "shell", ToolInput: "permission input", RequestID: "perm-1"}
+	awaitProgress("permission wait shown on web", func(v *ProgressSession) bool { return v.Status == "waiting_permission" })
+	env.awaitVisible("permission input")
+	send("allow", "bob", "allow")
+	awaitProgress("permission resolution clears waiting status", func(v *ProgressSession) bool { return v.Status == "working" })
+	// Action 3: Alice queues another task while Bob's turn is active.
+	send("third", "alice", "third task")
+	env.waitFor("third request queued", 3*time.Second, func() bool { return usageTestRead(t, srv.URL).QueuedMessages == 1 })
+	a.session.events <- Event{Type: EventText, Content: "second intermediate"}
+	a.session.events <- Event{Type: EventResult, Content: "second final", Done: true}
+	env.awaitVisible("second final")
+	env.awaitSendCount(3)
+	a.session.events <- Event{Type: EventResult, Content: "third final", Done: true}
+	env.awaitVisible("third final")
+	awaitProgress("completed answer retained", func(v *ProgressSession) bool {
+		return v.Status == "completed" && v.Finished && v.UserID == "alice" && v.Turn == 3 && v.Result == "third final"
+	})
+	if got := progressTestRead(t, srv.URL, "").Queue; len(got) != 0 {
+		t.Fatalf("completed requests remain queued: %+v", got)
+	}
+	for _, answer := range []string{"first final", "second final", "third final"} {
+		count := 0
+		for _, message := range p.getSent() {
+			if message == answer {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("final answer %q delivered %d times: %v", answer, count, p.getSent())
+		}
+	}
+	for _, message := range p.getSent() {
+		for _, forbidden := range []string{"intermediate", "private reasoning", "inspect repository", "inspection complete", "instant confirmation"} {
+			if strings.Contains(message, forbidden) {
+				t.Fatalf("IM leaked progress: %q", message)
+			}
+		}
+	}
+	if p.cards.Load() != 0 || len(p.getPreviewOpens()) != 0 || len(p.getPreviewUpdates()) != 0 {
+		t.Fatal("final-only mode created an IM streaming card/preview")
+	}
+}
+
+// CUJ: submit work, queue two follow-ups, then stop in the original chat.
+// The read-only web queue must disappear as soon as the engine drops it.
+func TestCUJ_I7_QueueDetailsClearWhenUserStops(t *testing.T) {
+	env := newReceiptAckEnv(t, nil)
+	env.engine.SetDisplayConfig(DisplayCfg{FinalOnly: true})
+	srv := usageTestServer(t, env.engine)
+	send := func(id, user, content string) {
+		env.engine.ReceiveMessage(env.plat, &Message{SessionKey: "test:shared", Platform: "test", UserID: user, UserName: user, MessageID: id, ReplyCtx: id, Content: content})
+	}
+	send("first", "alice", "first task")
+	env.awaitStartup()
+	close(env.startup.release)
+	env.awaitSendCount(1)
+	send("second", "bob", "second task")
+	send("third", "carol", "third task")
+	env.waitFor("queue visible in original chat", 3*time.Second, func() bool { return len(env.plat.getSent()) >= 2 })
+	queued := progressTestRead(t, srv.URL, "").Queue
+	if len(queued) != 2 || queued[0].Position != 1 || queued[1].Position != 2 || queued[0].Request != "second task" || queued[1].Request != "third task" {
+		t.Fatalf("web queue lost order or request content: %+v", queued)
+	}
+	filtered := progressTestRead(t, srv.URL, "?user=carol&platform=test").Queue
+	if len(filtered) != 1 || filtered[0].Position != 2 || filtered[0].Key != queued[1].Key {
+		t.Fatalf("user-filtered queue lost actual position: %+v", filtered)
+	}
+	send("stop", "alice", "/stop")
+	env.awaitVisible(env.engine.i18n.T(MsgExecutionStopped))
+	env.waitFor("stopped queue cleared on web", 3*time.Second, func() bool { return len(progressTestRead(t, srv.URL, "").Queue) == 0 })
+	env.startup.session.sendMu.Lock()
+	defer env.startup.session.sendMu.Unlock()
+	if len(env.startup.session.sendCalls) != 1 {
+		t.Fatal("read-only polling or stopping sent a queued request to the agent")
+	}
+}
+
+type cujProgressPlatform struct {
+	stubPlatformEngine
+	results chan cujProgressReply
+}
+type cujProgressReply struct {
+	owner   string
+	status  string
+	updates []string
+	final   string
+	results chan cujProgressReply
+}
+
+func (p *cujProgressPlatform) StartProgressReply(_ context.Context, rc any, _ time.Time, _ Language) ProgressReply {
+	return &cujProgressReply{owner: rc.(string), results: p.results}
+}
+func (r *cujProgressReply) Update(text string) { r.updates = append(r.updates, text) }
+func (r *cujProgressReply) Finish(status, answer string) bool {
+	r.status, r.final = status, answer
+	r.results <- *r
+	return true
+}
+
+func TestCUJ_I8_ProgressKeepsQueuedRepliesSeparate(t *testing.T) {
+	p := &cujProgressPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, results: make(chan cujProgressReply, 4)}
+	s := &asyncInputSession{events: make(chan Event, 16)}
+	e := NewEngine("demo", &controllableAgent{nextSession: s}, []Platform{p}, t.TempDir()+"/sessions.json", LangChinese)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetDisplayConfig(DisplayCfg{FinalOnly: true})
+	e.SetReplyFooterEnabled(false)
+	e.SetShowContextIndicator(false)
+	e.SetShowWorkdirIndicator(false)
+	send := func(id string) {
+		e.ReceiveMessage(p, &Message{SessionKey: "test:one", Platform: p.Name(), UserID: "one", Content: "task " + id, MessageID: id, ReplyCtx: id})
+	}
+	started := func(n int) {
+		waitAsyncInput(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.sent) == n })
+	}
+	finish := func(answer string) cujProgressReply {
+		t.Helper()
+		s.events <- Event{Type: EventResult, Done: true, Content: answer}
+		select {
+		case r := <-p.results:
+			return r
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing progress final")
+			return cujProgressReply{}
+		}
+	}
+	send("first")
+	started(1)
+	send("second")
+	ok := true
+	s.events <- Event{Type: EventThinking, Content: "private reasoning"}
+	s.events <- Event{Type: EventCommentary, Content: "我先核对日志时间。"}
+	s.events <- Event{Type: EventToolUse, ToolName: "MCP", ToolInput: "logs:search_logs\nprivate arguments", RequestID: "one"}
+	s.events <- Event{Type: EventToolResult, ToolResult: "private data", ToolSuccess: &ok, RequestID: "one"}
+	s.events <- Event{Type: EventCommentary, Content: "token=private"}
+	s.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "rg private file.go", RequestID: "two"}
+	first := finish("final one")
+	updates := strings.Join(first.updates, "\n")
+	if first.owner != "first" || first.final != "final one" || !strings.Contains(first.status, "耗时") || strings.Contains(updates, "private") ||
+		!strings.Contains(updates, "我先核对日志时间。") || !strings.Contains(updates, "已查询日志") || !strings.Contains(updates, "查看相关代码") {
+		t.Fatalf("incorrect first turn %+v", first)
+	}
+	started(2)
+	s.events <- Event{Type: EventToolUse, ToolName: "query_metrics"}
+	second := finish("final two")
+	if second.owner != "second" || second.final != "final two" || len(second.updates) != 1 || !strings.Contains(second.updates[0], "监控指标") || strings.Contains(second.updates[0], "日志") {
+		t.Fatalf("progress leaked across queued turns %+v", second)
+	}
+	waitAsyncInput(t, func() bool { return !e.sessions.GetOrCreateActive("test:one").Busy() })
+	if strings.Contains(strings.Join(p.getSent(), "\n"), "final ") || len(p.results) > 0 {
+		t.Fatal("extra final reply")
+	}
+}
+
+type cujOutputPlatform struct{ cujProgressPlatform }
+
+func (*cujOutputPlatform) AutoSendFiles() bool { return true }
+func (p *cujOutputPlatform) SendGeneratedFile(_ context.Context, rc any, f FileAttachment) error {
+	return p.Send(context.Background(), rc, rc.(string)+":"+f.FileName)
+}
+
+type cujOutputSession struct{ asyncInputSession }
+type cujOutputTurn struct {
+	*cujOutputSession
+	name string
+}
+
+func (s *cujOutputSession) NewFileTurn() (GeneratedFileTurn, error) {
+	return &cujOutputTurn{cujOutputSession: s}, nil
+}
+func (f *cujOutputTurn) Send(text, id string, images []ImageAttachment, files []FileAttachment) error {
+	f.name = id + ".xlsx"
+	return f.asyncInputSession.Send(text, id, images, files)
+}
+func (f *cujOutputTurn) Close() {}
+func (f *cujOutputTurn) Finish(text string, _ int64, send func(FileAttachment) error) (string, bool, error) {
+	err := send(FileAttachment{FileName: f.name, Data: []byte("report")})
+	return strings.TrimSuffix(text, " [file]"), err == nil, err
+}
+
+func TestCUJ_I9_QueuedOutputsReturnToOrigin(t *testing.T) {
+	p := &cujOutputPlatform{cujProgressPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, results: make(chan cujProgressReply, 4)}}
+	s := &cujOutputSession{asyncInputSession{events: make(chan Event, 8)}}
+	e := NewEngine("outputs", &controllableAgent{nextSession: s}, []Platform{p}, t.TempDir()+"/sessions.json", LangChinese)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetDisplayConfig(DisplayCfg{FinalOnly: true})
+	e.SetReplyFooterEnabled(false)
+	e.SetShowContextIndicator(false)
+	e.SetShowWorkdirIndicator(false)
+	send := func(id string) {
+		e.ReceiveMessage(p, &Message{SessionKey: "test:one", Platform: p.Name(), UserID: "one", Content: "report " + id, MessageID: id, ReplyCtx: id})
+	}
+	send("a")
+	for i, id := range []string{"a", "b", "c"} {
+		waitAsyncInput(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.sent) == i+1 })
+		if i == 0 {
+			send("b")
+			send("c")
+		}
+		if i == 2 {
+			e.SetAttachmentSendEnabled(false)
+		}
+		s.events <- Event{Type: EventResult, Done: true, ResultStatus: ResultStatusSuccess, Content: "done [file]"}
+		select {
+		case r := <-p.results:
+			want := "done"
+			if i == 2 {
+				want += "\n\n" + e.i18n.T(MsgOutputFileFailed)
+			}
+			if r.owner != id || r.final != want {
+				t.Fatalf("wrong final for %s: %q", id, r.final)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("no reply")
+		}
+	}
+	visible := strings.Join(p.getSent(), " ")
+	if strings.Count(visible, ".xlsx") != 2 || !strings.Contains(visible, "a:a.xlsx") || !strings.Contains(visible, "b:b.xlsx") {
+		t.Fatalf("misrouted files %q", visible)
+	}
+}

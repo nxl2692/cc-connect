@@ -13,6 +13,7 @@ import { sessionOwnerLabel } from '@/pages/Sessions/sessionIdentity';
 import CommandDialog from './CommandDialog';
 import Composer from './Composer';
 import MessageList from './MessageList';
+import SessionProgress from './SessionProgress';
 import ProjectChats from './ProjectChats';
 import { useConversation } from './useConversation';
 
@@ -47,6 +48,10 @@ export default function ChatView() {
     list.current?.toEnd();
     send(text);
   };
+
+  if (chat.loaded && chat.bridge?.readOnlyProgress) {
+    return <SessionProgress key={sessionId} initialSession={sessionId} fromChat />;
+  }
 
   const picked = sessionId ? session : null;
   const title = sessionId ? (picked ? chatTitle(picked, t('chat.untitled')) : project) : t('chat.web');

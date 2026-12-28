@@ -23,6 +23,7 @@ export interface BridgeConfig {
 
 export interface BridgeConfigResult {
   config: BridgeConfig | null;
+  readOnlyProgress?: boolean;
   unavailable?: 'disabled' | 'start-failed' | 'management-error';
   detail?: string;
 }
@@ -170,7 +171,7 @@ export function useBridgeSocket({ bridgeCfg, platformName = 'web', sessionKey, s
 export async function fetchBridgeConfig(): Promise<BridgeConfigResult> {
   try {
     const status = await api.get<any>('/status');
-    if (!status.bridge?.enabled) return { config: null, unavailable: 'disabled' };
+    if (!status.bridge?.enabled) return { config: null, unavailable: 'disabled', readOnlyProgress: status.read_only_progress === true };
     if (!status.bridge.listening) {
       return { config: null, unavailable: 'start-failed', detail: status.bridge.last_error || '' };
     }

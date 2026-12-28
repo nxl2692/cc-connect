@@ -319,6 +319,32 @@ test('Refresh keeps the connection', async () => {
   await page.context().close();
 });
 
+test('with Bridge off the selected chat shows live progress, queue and history without a composer', async () => {
+  const selected = { ...slack, key: 'live-1', session_id: slack.id, status: 'working', turn: 1, tool_count: 1,
+    history: api['/projects/demo/sessions/s1'].history };
+  let calls = 0;
+  const page = await app.open('/chats/demo/s1', { api: {
+    ...api,
+    '/status': { read_only_progress: true, bridge: { enabled: false } },
+    '/projects/demo/progress': () => ({
+      sampled_at: slack.updated_at, read_only: true, sessions: [selected],
+      selected: { ...selected, preview: ++calls === 1 ? 'Looking up logs' : 'Finished looking up logs' },
+      queue: [{ key: 'q1', queue_key: 'q', position: 1, request: 'Queued follow-up', platform: 'slack', user_id: 'u' }],
+    }),
+  } });
+  try {
+    await page.getByText('Read-only progress').waitFor();
+    await page.getByText('Queued follow-up').waitFor();
+    await page.getByText('Finished looking up logs').waitFor();
+    await page.getByText('Saved conversation').click();
+    await page.getByText('The lock is held.').waitFor();
+    assert.equal(await page.locator('textarea').count(), 0);
+    assert.equal(await page.getByText('From the web').count(), 0);
+  } finally {
+    await page.context().close();
+  }
+});
+
 test('it says why messages can\'t be sent, and the history can still be read', async () => {
   for (const [bridge, title, detail] of [
     [{ enabled: false }, 'You can\'t send messages from this page yet'],

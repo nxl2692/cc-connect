@@ -258,6 +258,7 @@ const (
 
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
+	FinalOnly            bool    `toml:"final_only,omitempty"`
 	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
 	CardMode             *string `toml:"card_mode"`              // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	ThinkingMessages     *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true
@@ -1261,9 +1262,9 @@ func (c *Config) validateInternal(permissive bool) error {
 			return fmt.Errorf("config: %s.model_scope must be \"global\" or \"session\", got %q", prefix, proj.ModelScope)
 		}
 		switch strings.ToLower(strings.TrimSpace(proj.BusyMessageMode)) {
-		case "", "queue", "steer":
+		case "", "queue", "steer", "ask":
 		default:
-			return fmt.Errorf("config: %s.busy_message_mode must be \"queue\" or \"steer\" (got %q)", prefix, proj.BusyMessageMode)
+			return fmt.Errorf("config: %s.busy_message_mode must be \"queue\", \"steer\" or \"ask\" (got %q)", prefix, proj.BusyMessageMode)
 		}
 		if policy := proj.PermissionReview; policy != nil {
 			if policy.TimeoutSecs < 1 || policy.TimeoutSecs > 86400 || len(policy.Approvers) == 0 {

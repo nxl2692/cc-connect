@@ -709,3 +709,44 @@ func TestRunTopLevelCommandUnknown(t *testing.T) {
 		t.Fatal("runTopLevelCommand() handled unknown command")
 	}
 }
+
+type reloadPromptAgent struct {
+	stubMainAgent
+	system, extra string
+}
+
+func (a *reloadPromptAgent) ReloadProjectPrompts(system, extra string) {
+	a.system, a.extra = system, extra
+}
+
+func TestReloadConfig_ProjectPrompts(t *testing.T) {
+	agent := &reloadPromptAgent{}
+	engine := core.NewEngine("demo", agent, nil, "", core.LangEnglish)
+	defer engine.Stop()
+	path := filepath.Join(t.TempDir(), "config.toml")
+	reload := func(options string) error {
+		t.Helper()
+		const project = `[[projects]]
+name = "demo"
+[[projects.platforms]]
+type = "test"
+[projects.agent]
+type = "stub-main"
+[projects.agent.options]
+`
+		if err := os.WriteFile(path, []byte(project+options), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := reloadConfig(path, "demo", engine)
+		return err
+	}
+	if err := reload("system_prompt='base'\nappend_system_prompt='one'"); err != nil || agent.system != "base" || agent.extra != "one" {
+		t.Fatalf("reload: prompts = %q, %q, err = %v", agent.system, agent.extra, err)
+	}
+	if err := reload("append_system_prompt=false"); err == nil || agent.extra != "one" {
+		t.Fatal("invalid reload must leave the previous prompts in effect")
+	}
+	if err := reload(""); err != nil || agent.system != "" || agent.extra != "" {
+		t.Fatalf("remove: prompts = %q, %q, err = %v", agent.system, agent.extra, err)
+	}
+}

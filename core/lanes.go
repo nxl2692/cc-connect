@@ -257,6 +257,12 @@ func (sm *SessionManager) LaneIsForeground(laneKey string) bool {
 // foreground. If another /bg already rotated the chat, the rotation is rejected
 // with ErrForegroundChanged instead of backgrounding a fresh, empty lane.
 func (sm *SessionManager) RotateForeground(baseKey, expectForeground, name string, status LaneStatus, question, workspace string, maxBackground int) (*Lane, *Lane, error) {
+	return sm.rotateForeground(baseKey, expectForeground, name, status, question, workspace, maxBackground, nil)
+}
+
+// reserve runs before the new lane is visible. The selected queued request
+// must acquire its fresh session before any racing chat message can claim it.
+func (sm *SessionManager) rotateForeground(baseKey, expectForeground, name string, status LaneStatus, question, workspace string, maxBackground int, reserve func(*Session, *Lane)) (*Lane, *Lane, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -324,7 +330,10 @@ func (sm *SessionManager) RotateForeground(baseKey, expectForeground, name strin
 
 	// Create the new lane's Session eagerly so a message racing in right after
 	// /bg can never create a "default" session under an unknown bucket.
-	sm.createLocked(newKey, name)
+	created := sm.createLocked(newKey, name)
+	if reserve != nil {
+		reserve(created, newLane)
+	}
 
 	sm.pruneLaneRecordsLocked(cl)
 	sm.saveLocked()

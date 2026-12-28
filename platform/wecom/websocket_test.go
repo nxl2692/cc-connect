@@ -252,6 +252,9 @@ func TestHandleMsgCallback_SingleChat_ChatIDFallback(t *testing.T) {
 		if rc.chatID != "zhangsan" {
 			t.Fatalf("expected chatID to fall back to userID 'zhangsan', got %q", rc.chatID)
 		}
+		if p.RequiresQuotedQuestionReply(msg.ReplyCtx) {
+			t.Fatal("private chat must retain free-text question answers")
+		}
 		if msg.ChatID != "zhangsan" || msg.ChatType != "single" {
 			t.Fatalf("single chat identity = (%q, %q)", msg.ChatID, msg.ChatType)
 		}
@@ -425,14 +428,11 @@ func TestHandleMsgCallback_SeparatesQuotedTextFromCurrentInstruction(t *testing.
 		if got, want := msg.Content, "修复这个问题"; got != want {
 			t.Fatalf("Content = %q, want %q", got, want)
 		}
-		if msg.QuotedContent != "请检查这段旧代码" || !p.RequiresQuotedQuestionReply(msg.ReplyCtx) {
-			t.Fatal("missing explicit group quote for question routing")
+		if msg.QuotedContent != "请检查这段旧代码" || !p.RequiresQuotedQuestionReply(msg.ReplyCtx) || !p.SupportsQuotedMessageChoices(msg.ReplyCtx) {
+			t.Fatalf("missing explicit group quote for question routing: %+v", msg)
 		}
-		if p.RequiresQuotedQuestionReply(wsReplyContext{chatType: "single"}) {
-			t.Fatal("private chats should accept free-text answers")
-		}
-		if got, want := msg.ExtraContent, "[Quoted message]:\n请检查这段旧代码\n\n"; got != want {
-			t.Fatalf("ExtraContent = %q, want %q", got, want)
+		if !strings.HasSuffix(msg.ExtraContent, "[Quoted message]:\n请检查这段旧代码\n\n") {
+			t.Fatalf("quoted text missing from ExtraContent: %q", msg.ExtraContent)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("handler not called")
@@ -467,8 +467,8 @@ func TestHandleMsgCallback_MentionOnlyWithQuoteStillDispatches(t *testing.T) {
 		if msg.Content != "" {
 			t.Fatalf("Content = %q, want empty current instruction", msg.Content)
 		}
-		if got, want := msg.ExtraContent, "[Quoted message]:\n总结这段内容\n\n"; got != want {
-			t.Fatalf("ExtraContent = %q, want %q", got, want)
+		if !strings.HasSuffix(msg.ExtraContent, "[Quoted message]:\n总结这段内容\n\n") {
+			t.Fatalf("quoted text missing from ExtraContent: %q", msg.ExtraContent)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("handler not called")

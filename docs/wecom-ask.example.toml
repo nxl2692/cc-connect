@@ -1,0 +1,38 @@
+# Merge these settings into existing sections, keeping credentials and
+# project-specific options in the local config. Do not append another bot.
+# 将这些选项合并到已有配置段，保留本地凭证、工作目录与模型设置。
+attachment_send = "on"
+
+[display]
+final_only = true
+
+[background]
+enabled = true
+# Per chat, in addition to the foreground. Both use the same working directory.
+# 每个会话先允许一个后台任务。前后台共用工作目录，避免并行修改同一文件。
+max_tasks = 1
+
+[[projects]]
+name = "example"
+busy_message_mode = "ask"
+inject_sender = true
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+backend = "app_server"
+workspace_dependencies = true
+
+[[projects.platforms]]
+type = "wecom"
+
+[projects.platforms.options]
+mode = "websocket"
+require_quoted_answers = true
+group_native_reply = true
+attachment_merge_window_ms = 3000
+live_progress = true
+auto_send_files = true
+# Keep existing bot_id, secret, directory_corp_id and directory_secret_file.
+# 管理端需要配置独立的访问令牌，只读进度无需启用 Bridge。

@@ -125,6 +125,7 @@ level = "info" # debug, info, warn, error
 # 设为 0 表示不截断（显示完整内容）。
 
 # [display]
+# final_only = false  # Keep intermediate output on the management page / 即时消息仅发送最终回答，网页可看进度
 # mode = "full"             # Display mode: "full" (default), "compact", or "quiet"
 # card_mode = "legacy"      # Card rendering: "legacy" (default) or "rich" (Feishu Card 2.0)
 #                           # full: show thinking + tool messages as separate messages
@@ -1767,6 +1768,12 @@ app_secret = "your-feishu-app-secret"
 #
 # [projects.platforms.options]
 # mode = "websocket"
+# group_native_reply = true  # Quote the triggering group message / 原生引用群聊问题
+# live_progress = true       # Requires display.final_only / 延迟显示长任务进度
+# auto_send_files = true     # Requires final_only and attachment_send / 自动回传本轮生成的文件
+# attachment_merge_window_ms = 3000  # 0 disables merging / 0 关闭附件与说明合并
+# directory_corp_id = "your-corp-id"
+# directory_secret_file = "/absolute/path/to/wecom-directory-secret"
 # require_quoted_answers = false  # Require a quoted question for group answers / 群聊需引用当前追问才能作答
 # welcome_enabled = true    # WS enter_chat welcome; not application XML mode / WS 进入私聊引导，不适用于应用 XML 模式
 # welcome_message = ""      # Optional custom text / 可选自定义引导
@@ -1975,6 +1982,7 @@ app_secret = "your-feishu-app-secret"
 
 # [[projects]]
 # name = "my-codex-project"
+# busy_message_mode = "ask"  # WeCom app-server queue choices. Default: queue / 企微忙时选择卡片，默认排队
 #
 # [projects.agent]
 # type = "codex"

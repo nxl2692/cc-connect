@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { jobName } from '@/lib/jobName';
+import LiveUsage from '@/components/LiveUsage';
 import Page from '@/components/Layout/Page';
 import ChatRow, { newestFirst } from '@/components/ChatRow';
 import Problem from '@/components/Problem';
@@ -88,6 +89,7 @@ export default function Home() {
       })}
     >
       {stale && <StaleNotice onRetry={reload} />}
+      {status.read_only_progress && <LiveUsage />}
 
       {(jobs.failed.length > 0 || jobs.error !== undefined || degraded.length > 0 || unreadable.length > 0) && (
         <Section title={t('home.attention')}>

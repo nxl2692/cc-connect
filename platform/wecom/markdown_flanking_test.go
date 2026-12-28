@@ -103,8 +103,7 @@ func TestCallbackReply_RepairsBoldFlanking(t *testing.T) {
 	defer server.Close()
 
 	p := &Platform{
-		apiBaseURL:     server.URL,
-		apiClient:      server.Client(),
+		wecomAPI:       wecomAPI{apiBaseURL: server.URL, apiClient: server.Client()},
 		agentID:        "1",
 		enableMarkdown: true,
 	}

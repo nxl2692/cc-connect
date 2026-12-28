@@ -56,6 +56,10 @@ func isWorkspaceDependenciesTool(namespace *string, tool string) bool {
 }
 
 func loadWorkspaceDependencies(configuredRoot string) (string, error) {
+	return describeWorkspaceDependencies(configuredRoot, false)
+}
+
+func describeWorkspaceDependencies(configuredRoot string, forResume bool) (string, error) {
 	root, err := workspaceDependenciesRuntimeRoot(configuredRoot)
 	if err != nil {
 		return "", err
@@ -111,6 +115,13 @@ func loadWorkspaceDependencies(configuredRoot string) (string, error) {
 	pnpm, err := firstWorkspaceExecutable(pnpmPaths...)
 	if err != nil {
 		return "", fmt.Errorf("locate bundled pnpm: %w", err)
+	}
+
+	if forResume {
+		// Expose only the validated document paths in application context.
+		return fmt.Sprintf("If load_workspace_dependencies is unavailable, use these verified local dependencies for spreadsheets, documents, slides and PDFs when needed. Follow the existing project permissions.\n"+
+			"Python executable: %q\nNode.js executable: %q\nNode.js packages (including @oai/artifact-tool): %q",
+			python, node, nodeModules), nil
 	}
 
 	artifactVersion := strings.TrimSpace(manifest.ArtifactToolVersion)

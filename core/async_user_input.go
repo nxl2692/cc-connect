@@ -158,6 +158,9 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		lines = append(lines, q.Question+": "+pending.answers[i])
 	}
 	prompt := strings.Join(lines, "\n")
+	if msg.ExtraContent != "" {
+		prompt = msg.ExtraContent + "\n" + prompt
+	}
 	state.mu.Unlock()
 
 	steered := false
