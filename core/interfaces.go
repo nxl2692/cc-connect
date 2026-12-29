@@ -423,6 +423,12 @@ type CardSender interface {
 	ReplyCard(ctx context.Context, replyCtx any, card *Card) error
 }
 
+// CommandTextPreference lets card-capable platforms use the full text
+// response for a built-in command with a native text renderer.
+type CommandTextPreference interface {
+	PrefersCommandText(command string) bool
+}
+
 // CardNavigationHandler is called by platforms to render a card for in-place
 // card updates (e.g. Feishu card.action.trigger callback). The action string
 // uses prefixes like "nav:/model" or "act:/model 3". This legacy API does not

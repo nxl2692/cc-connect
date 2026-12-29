@@ -75,3 +75,41 @@ func TestChatWelcome_EntryReachesEngineWithoutAgent(t *testing.T) {
 		t.Fatal("entry started an agent")
 	}
 }
+
+func TestWSStatusAndHelpReplyAsText(t *testing.T) {
+	f := newWSQuotaFixture(t, quotaOptions(10, 100))
+	f.p.liveProgress = true
+	agent := &welcomeWireAgent{}
+	e := core.NewEngine("test", agent, []core.Platform{f.p}, "", core.LangEnglish)
+	defer func() { _ = e.Stop() }()
+	for i, tc := range []struct{ command, want string }{
+		{"/status", "running: 0 · queued: 0"},
+		{"/help", "/new"},
+	} {
+		rc := wsReplyContext{reqID: "req" + tc.command, chatType: "single", chatID: "allowed-user", userID: "allowed-user", state: &wsReplyState{}}
+		e.ReceiveMessage(f.p, &core.Message{SessionKey: "wecom:allowed-user:allowed-user", Platform: "wecom", UserID: rc.userID, MessageID: rc.reqID, Content: tc.command, ReplyCtx: rc})
+		f.mu.Lock()
+		frames := append([]wsFrame(nil), f.frames...)
+		f.mu.Unlock()
+		if len(frames) != i+1 {
+			t.Fatalf("%s: expected one response, total frames %d", tc.command, len(frames))
+		}
+		frame := frames[i]
+		var body struct {
+			MsgType string
+			Stream  struct {
+				Content string
+				Finish  bool
+			}
+		}
+		if err := json.Unmarshal(frame.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if frame.Cmd != "aibot_respond_msg" || frame.Headers.ReqID != rc.reqID || body.MsgType != "stream" || !body.Stream.Finish || !strings.Contains(body.Stream.Content, tc.want) {
+			t.Errorf("%s: expected a complete text reply, got %q", tc.command, body.MsgType)
+		}
+	}
+	if agent.starts.Load() != 0 {
+		t.Fatal("command started an agent")
+	}
+}

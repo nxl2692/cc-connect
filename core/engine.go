@@ -13640,7 +13640,7 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 }
 
 func (e *Engine) cmdStatus(p Platform, msg *Message) {
-	if !supportsCards(p) {
+	if !supportsCommandCard(p, "status") {
 		agent, sessions, _, err := e.commandContext(p, msg)
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
@@ -13688,9 +13688,9 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 		s := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 		sessionDisplayName := sessions.GetSessionName(s.GetAgentSessionID())
 		if sessionDisplayName == "" {
-			sessionDisplayName = s.Name
+			sessionDisplayName = s.GetName()
 		}
-		sessionStr := e.i18n.Tf(MsgStatusSession, sessionDisplayName, len(s.History))
+		sessionStr := e.i18n.Tf(MsgStatusSession, sessionDisplayName, s.HistoryLen())
 
 		var cronStr string
 		if e.cronScheduler != nil {
@@ -13732,7 +13732,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			userIDStr,
 		)
 		statusText += e.taskStatusText(e.messageLaneKey(msg), s)
-		if runtimeLine := e.turnRuntimeStatus(msg.SessionKey, s); runtimeLine != "" {
+		if runtimeLine := e.turnRuntimeStatus(e.messageLaneKey(msg), s); runtimeLine != "" {
 			statusText += "\n" + runtimeLine
 		}
 		if taskLine := e.latestTaskStatusLine(msg.SessionKey, msg.UserID); taskLine != "" {
@@ -14457,7 +14457,7 @@ func langDisplayName(lang Language) string {
 }
 
 func (e *Engine) cmdHelp(p Platform, msg *Message) {
-	if !supportsCards(p) {
+	if !supportsCommandCard(p, "help") {
 		text := e.i18n.T(MsgHelp)
 		if e.backgroundCommandsAvailable() {
 			text += "\n\n/bg [list|show <n>|history [page]|stop <n>|allow|deny <n>]\n  " + e.i18n.T(MsgBuiltinCmdBg) +
@@ -18412,6 +18412,11 @@ func (e *Engine) replyWithButtons(p Platform, replyCtx any, content string, butt
 func supportsCards(p Platform) bool {
 	_, ok := p.(CardSender)
 	return ok
+}
+
+func supportsCommandCard(p Platform, command string) bool {
+	pref, ok := p.(CommandTextPreference)
+	return supportsCards(p) && (!ok || !pref.PrefersCommandText(command))
 }
 
 // replyWithCard sends a structured card via CardSender.

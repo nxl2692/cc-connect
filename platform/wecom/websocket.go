@@ -695,6 +695,12 @@ func (p *WSPlatform) sendMarkdown(ctx context.Context, rc wsReplyContext, conten
 	return nil
 }
 
+// The full status and help views can be rejected as template cards.
+// Send them as a finished text stream and reserve cards for interactions.
+func (*WSPlatform) PrefersCommandText(command string) bool {
+	return command == "status" || command == "help"
+}
+
 var _ core.CardSender = (*WSPlatform)(nil)
 
 // SendCard sends a structured card via aibot_send_msg. Implements core.CardSender.
